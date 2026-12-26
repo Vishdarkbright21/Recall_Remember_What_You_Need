@@ -1,4 +1,4 @@
-const CACHE_NAME = "recall-shell-v16";
+const CACHE_NAME = "recall-shell-v20";
 const SHELL_ASSETS = [
   "/",
   "/index.html",

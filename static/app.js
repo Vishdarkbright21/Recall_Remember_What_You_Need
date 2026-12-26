@@ -154,6 +154,46 @@
   const renderMarkdownWithToc = md.renderMarkdownWithToc;
   const highlightText = md.highlightText;
 
+  function confirmDialog({ title = "Are you sure?", message = "", confirmText = "Confirm", cancelText = "Cancel", danger = false } = {}) {
+    const overlay = el("confirm-overlay");
+    if (!overlay) return Promise.resolve(window.confirm(message || title));
+    el("confirm-title").textContent = title;
+    el("confirm-message").textContent = message;
+    const okBtn = el("confirm-ok-btn");
+    const cancelBtn = el("confirm-cancel-btn");
+    const closeBtn = el("confirm-close-btn");
+    okBtn.textContent = confirmText;
+    cancelBtn.textContent = cancelText;
+    okBtn.className = danger ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
+    overlay.hidden = false;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (result) => {
+        if (settled) return;
+        settled = true;
+        overlay.hidden = true;
+        document.removeEventListener("keydown", onKey);
+        overlay.onclick = null;
+        okBtn.onclick = null;
+        cancelBtn.onclick = null;
+        closeBtn.onclick = null;
+        resolve(result);
+      };
+      const onKey = (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          done(false);
+        }
+      };
+      document.addEventListener("keydown", onKey);
+      overlay.onclick = (e) => { if (e.target === overlay) done(false); };
+      okBtn.onclick = () => done(true);
+      cancelBtn.onclick = () => done(false);
+      closeBtn.onclick = () => done(false);
+      setTimeout(() => (danger ? cancelBtn : okBtn).focus(), 0);
+    });
+  }
+
   function showToast(message, kind = "") {
     const node = el("toast");
     node.textContent = message;
@@ -316,7 +356,7 @@
 
   function handleApiCodeError(data, status) {
     if (status === 400 && data?.code === "missing_api_key" && multiUserMode) {
-      openSettingsModal("Add your Sarvam API key below to use AI features.");
+      showToast(data.error || "SARVAM_API_KEY is missing in .env on the server.", "error");
     }
   }
 
@@ -371,12 +411,6 @@
   async function refreshSettingsModal() {
     if (!multiUserMode) return;
     el("settings-user-label").textContent = currentUser ? `${currentUser.displayName || currentUser.email} · ${currentUser.email}` : "Signed in";
-    try {
-      const meta = await apiGet("/api/settings/api-key");
-      el("settings-key-status").textContent = meta.configured
-        ? `Saved (encrypted): ${meta.masked}`
-        : "Not configured — add your own Sarvam API key to use AI features.";
-    } catch {}
     try {
       const tokRes = await apiGet("/api/settings/tokens");
       const list = el("settings-token-list");
@@ -461,15 +495,17 @@
         if (el("ai-caps-tag")) el("ai-caps-tag").hidden = false;
         if (el("no-key-tag")) el("no-key-tag").hidden = true;
         pill.className = "status-pill online";
-        label.textContent = multiUserMode ? "Online · Personal key ready" : "Online · Sarvam AI + MCP ready";
+        label.textContent = multiUserMode
+          ? (data.api_key_source === "personal" ? "Online · Personal key ready" : "Online · Sarvam AI ready")
+          : "Online · Sarvam AI + MCP ready";
       } else {
         if (el("ai-caps-tag")) el("ai-caps-tag").hidden = true;
         if (el("no-key-tag")) {
           el("no-key-tag").hidden = false;
-          el("no-key-tag").textContent = multiUserMode ? "AI inactive · Add key in Settings" : "AI inactive · Missing .env key";
+          el("no-key-tag").textContent = "AI inactive · Missing .env key";
         }
         pill.className = "status-pill offline";
-        label.textContent = multiUserMode ? "Add Sarvam key in Settings" : "API key missing in .env";
+        label.textContent = "API key missing in .env";
       }
     } catch {
       pill.className = "status-pill offline";
@@ -1098,56 +1134,6 @@
     if (el("settings-btn")) el("settings-btn").onclick = () => openSettingsModal();
     if (el("settings-close-btn")) el("settings-close-btn").onclick = () => { el("settings-overlay").hidden = true; };
 
-    if (el("settings-save-key-btn")) {
-      el("settings-save-key-btn").onclick = async () => {
-        const fb = el("settings-feedback");
-        const key = el("settings-api-key-input").value.trim();
-        if (!key) { fb.textContent = "Paste your Sarvam API key first."; fb.className = "auth-error"; fb.hidden = false; return; }
-        el("settings-save-key-btn").disabled = true;
-        try {
-          const meta = await apiPost("/api/settings/api-key", { api_key: key, verify: true });
-          el("settings-api-key-input").value = "";
-          fb.textContent = `Verified and encrypted (${meta.masked}).`;
-          fb.className = "auth-note";
-          fb.hidden = false;
-          await refreshSettingsModal();
-          await checkHealth();
-        } catch (err) {
-          fb.textContent = err.message;
-          fb.className = "auth-error";
-          fb.hidden = false;
-        } finally {
-          el("settings-save-key-btn").disabled = false;
-        }
-      };
-    }
-    if (el("settings-test-key-btn")) {
-      el("settings-test-key-btn").onclick = async () => {
-        const fb = el("settings-feedback");
-        try {
-          await apiPost("/api/settings/api-key/test", {});
-          fb.textContent = "Key works with Sarvam AI.";
-          fb.className = "auth-note";
-          fb.hidden = false;
-        } catch (err) {
-          fb.textContent = err.message;
-          fb.className = "auth-error";
-          fb.hidden = false;
-        }
-      };
-    }
-    if (el("settings-delete-key-btn")) {
-      el("settings-delete-key-btn").onclick = async () => {
-        if (!confirm("Delete your saved Sarvam API key?")) return;
-        await apiDelete("/api/settings/api-key");
-        await refreshSettingsModal();
-        await checkHealth();
-        const fb = el("settings-feedback");
-        fb.textContent = "Saved API key deleted.";
-        fb.className = "auth-note";
-        fb.hidden = false;
-      };
-    }
     if (el("settings-create-token-btn")) {
       el("settings-create-token-btn").onclick = async () => {
         const label = el("settings-token-label").value.trim() || "MCP Token";
@@ -1167,7 +1153,13 @@
     }
     if (el("settings-delete-account-btn")) {
       el("settings-delete-account-btn").onclick = async () => {
-        if (!confirm("Permanently delete your account and all saved chapters, notes, quizzes, and keys?")) return;
+        const ok = await confirmDialog({
+          title: "Delete your account?",
+          message: "This will permanently delete your account along with all saved chapters, notes, quizzes, and tokens. This cannot be undone.",
+          confirmText: "Delete Account",
+          danger: true,
+        });
+        if (!ok) return;
         await apiDelete("/api/account");
         if (db.clearCurrentUserData) await db.clearCurrentUserData();
         window.location.reload();
@@ -1192,7 +1184,7 @@
       if (el("settings-btn")) el("settings-btn").hidden = true;
       el("settings-overlay").hidden = true;
       if (el("ai-caps-tag")) el("ai-caps-tag").hidden = true;
-      if (el("no-key-tag")) { el("no-key-tag").hidden = false; el("no-key-tag").textContent = "AI inactive · Add key in Settings"; }
+      if (el("no-key-tag")) { el("no-key-tag").hidden = false; el("no-key-tag").textContent = "Sign in to start"; }
       showAuthOverlay(true);
     };
     el("auth-form").onsubmit = async (e) => {
@@ -1237,9 +1229,6 @@
         await checkHealth();
         await syncBook(true);
         if (syncQueue) syncQueue.flush(true);
-        if (multiUserMode && !data.api_key?.configured) {
-          openSettingsModal("Welcome! Add your personal Sarvam API key to enable AI features.", true);
-        }
       } catch {
         errBox.textContent = "Could not reach server.";
         errBox.hidden = false;
@@ -1368,7 +1357,14 @@
 
     el("delete-chapter-btn").onclick = async () => {
       const ch = activeChapterMeta();
-      if (!ch || !confirm(`Delete "${ch.title}" from chapters/?`)) return;
+      if (!ch) return;
+      const ok = await confirmDialog({
+        title: "Delete chapter?",
+        message: `Are you sure you want to delete "${ch.title}"? This action cannot be undone.`,
+        confirmText: "Delete Chapter",
+        danger: true,
+      });
+      if (!ok) return;
       try {
         await apiPost("/api/chapters/delete", { id: ch.id });
         delete chapterCache[ch.id];
@@ -1407,7 +1403,13 @@
         showToast("Pull request merged to chapters/ (backup saved).", "success");
       } catch (err) {
         if (String(err.message).includes("changed")) {
-          if (confirm(`${err.message}\n\nForce merge anyway?`)) {
+          const ok = await confirmDialog({
+            title: "Chapter changed",
+            message: `${err.message}\n\nDo you want to force merge this pull request anyway?`,
+            confirmText: "Force Merge",
+            danger: true,
+          });
+          if (ok) {
             const merged = await apiPost("/api/reviews/merge", { id: activePrId, force: true });
             prefs.activeChapterId = merged.chapterId;
             savePrefs();

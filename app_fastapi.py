@@ -253,11 +253,32 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 raise HTTPException(status_code=403, detail={"error": "Invalid or missing CSRF token.", "code": "csrf_invalid"})
         return ctx
 
+    def _shared_sarvam_key() -> str:
+        flag = (os.environ.get("RECALL_ALLOW_SHARED_KEY") or "1").strip().lower()
+        if flag in ("0", "false", "no", "off"):
+            return ""
+        return (os.environ.get("SARVAM_API_KEY") or "").strip()
+
+    def _effective_api_key_meta(user_id: Optional[str]) -> Dict[str, Any]:
+        if user_id:
+            personal = get_store().get_user_api_key_meta(user_id)
+            if personal.get("configured"):
+                return {**personal, "source": "personal"}
+        if _shared_sarvam_key():
+            return {
+                "configured": True,
+                "source": "shared",
+                "key_last4": "",
+                "masked": "Shared server key",
+                "updatedAt": None,
+            }
+        return {"configured": False, "source": "none", "key_last4": "", "masked": "", "updatedAt": None}
+
     def _require_user_sarvam_key(user_id: str) -> str:
         st = get_store()
-        key = st.get_decrypted_user_api_key(user_id)
+        key = st.get_decrypted_user_api_key(user_id) or _shared_sarvam_key()
         if not key:
-            raise MissingApiKeyError("No Sarvam API key saved for your account. Add your key in Settings.")
+            raise MissingApiKeyError("No Sarvam API key configured. Set SARVAM_API_KEY in .env or add your key in Settings.")
         if not rate_limiter.allow(f"ai:{user_id}", AI_RATE_LIMIT_PER_MIN, 60.0):
             raise HTTPException(status_code=429, detail={"error": "AI rate limit reached. Try again in a minute."})
         return key
@@ -287,7 +308,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
     async def health(request: Request):
         st = get_store()
         ctx = _resolve_session_or_token(request)
-        key_meta = st.get_user_api_key_meta(ctx["user_id"]) if ctx else {"configured": False}
+        key_meta = _effective_api_key_meta(ctx["user_id"] if ctx else None)
         db_ok = await run_in_threadpool(st.ping)
         return {
             "ok": db_ok,
@@ -298,6 +319,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             "db_ok": db_ok,
             "vault_configured": is_master_key_configured(),
             "api_key_configured": bool(key_meta.get("configured")),
+            "api_key_source": key_meta.get("source", "none"),
             "model": MODEL_NAME,
             "conversations_model": CONVERSATIONS_MODEL,
             "prism_model": PRISM_MODEL,
@@ -325,9 +347,9 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 "authenticated": False,
                 "user": None,
                 "csrf_token": None,
-                "api_key": {"configured": False, "masked": "", "key_last4": ""},
+                "api_key": _effective_api_key_meta(None),
             }
-        key_meta = get_store().get_user_api_key_meta(ctx["user_id"])
+        key_meta = _effective_api_key_meta(ctx["user_id"])
         return {
             "auth_required": True,
             "multi_user": True,
@@ -362,7 +384,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 "authenticated": True,
                 "user": user,
                 "csrf_token": csrf_tok,
-                "api_key": {"configured": False, "masked": "", "key_last4": ""},
+                "api_key": _effective_api_key_meta(user["id"]),
             },
         )
         _session_cookie_set(resp, request, raw_tok)
@@ -381,7 +403,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         if not user:
             return _error_response(401, "Invalid email or password.")
         raw_tok, csrf_tok, _ = await run_in_threadpool(lambda: st.create_session(user["id"]))
-        key_meta = await run_in_threadpool(lambda: st.get_user_api_key_meta(user["id"]))
+        key_meta = await run_in_threadpool(lambda: _effective_api_key_meta(user["id"]))
         resp = JSONResponse(
             status_code=200,
             content={
@@ -419,7 +441,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
 
     @app.get("/api/settings/api-key")
     async def get_api_key_settings(user: Dict[str, Any] = Depends(require_user)):
-        return await run_in_threadpool(lambda: get_store().get_user_api_key_meta(user["user_id"]))
+        return await run_in_threadpool(lambda: _effective_api_key_meta(user["user_id"]))
 
     @app.post("/api/settings/api-key")
     async def save_api_key_settings(request: Request, user: Dict[str, Any] = Depends(require_user)):
@@ -448,7 +470,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
     @app.delete("/api/settings/api-key")
     async def delete_api_key_settings(user: Dict[str, Any] = Depends(require_user)):
         await run_in_threadpool(lambda: get_store().delete_user_api_key(user["user_id"]))
-        return {"configured": False, "key_last4": "", "masked": "", "updatedAt": None}
+        return await run_in_threadpool(lambda: _effective_api_key_meta(user["user_id"]))
 
     @app.get("/api/settings/tokens")
     async def list_tokens(user: Dict[str, Any] = Depends(require_user)):
