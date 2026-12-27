@@ -30,13 +30,17 @@
       theme: "light",
       language: "en-IN",
       activeChapterId: null,
+      activeCollectionId: null,
+      collectionPanelHidden: false,
       collapsedSections: {},
       readerMode: "original",
       translateStyle: "code-mixed",
       speaker: "ritu_hi_edtech",
       pace: "1.0",
       model: "sarvam-105b",
-      dictId: ""
+      dictId: "",
+      leftCollapsed: false,
+      rightCollapsed: false
     };
     try {
       const parsed = JSON.parse(localStorage.getItem(prefsStorageKey(userId)) || "{}");
@@ -50,7 +54,12 @@
 
   let prefs = loadPrefs();
   let book = {
+    defaultCollectionId: "my-library",
+    collections: [],
     sections: [],
+    archivedChapters: [],
+    trashedChapters: [],
+    libraryFileCount: 0,
     proposals: [],
     notes: [],
     pomodoro: { settings: { focusMin: 25, shortBreakMin: 5, longBreakMin: 15, soundEnabled: true }, sessions: [] },
@@ -86,7 +95,7 @@
   let recallRecorder = null;
   let recallChunks = [];
   let searchQuery = "";
-  let activeView = "reader";
+  let activeView = "dashboard";
   let activePrId = null;
   let activeQuizId = null;
   let quizAnswers = {};
@@ -139,7 +148,20 @@
     if (el("translit-input")) el("translit-input").value = "";
     if (el("pr-instruction-input")) el("pr-instruction-input").value = "";
     if (window.RecallExtensions?.reset) window.RecallExtensions.reset();
-    book = { sections: [], proposals: [], notes: [], pomodoro: { settings: { focusMin: 25, shortBreakMin: 5, longBreakMin: 15, soundEnabled: true }, sessions: [] }, quizzes: [] };
+    if (window.RecallLearning?.reset) window.RecallLearning.reset();
+    if (window.RecallLibrary?.reset) window.RecallLibrary.reset();
+    book = {
+      defaultCollectionId: "my-library",
+      collections: [],
+      sections: [],
+      archivedChapters: [],
+      trashedChapters: [],
+      libraryFileCount: 0,
+      proposals: [],
+      notes: [],
+      pomodoro: { settings: { focusMin: 25, shortBreakMin: 5, longBreakMin: 15, soundEnabled: true }, sessions: [] },
+      quizzes: []
+    };
   }
 
   function saveCache() {
@@ -236,6 +258,9 @@
   }
 
   function allChapters() {
+    if (Array.isArray(book.collections) && book.collections.length) {
+      return book.collections.flatMap((col) => col.chapters || []);
+    }
     return (book.sections || []).flatMap((sec) => sec.chapters || []);
   }
 
@@ -554,109 +579,114 @@
     return syncInFlight;
   }
 
+  let readerScrollTop = 0;
+
+  function applyPanelLayout() {
+    const shell = document.querySelector(".app-shell");
+    if (!shell) return;
+    const leftClosed = Boolean(prefs.leftCollapsed);
+    const rightClosed = Boolean(prefs.rightCollapsed);
+    shell.classList.toggle("left-collapsed", leftClosed);
+    shell.classList.toggle("right-collapsed", rightClosed);
+    const leftBtn = el("toggle-left-sidebar-btn");
+    const rightBtn = el("toggle-right-panel-btn");
+    if (leftBtn) {
+      leftBtn.setAttribute("aria-pressed", String(leftClosed));
+      leftBtn.title = leftClosed ? "Show left sidebar (Ctrl+B)" : "Collapse left sidebar (Ctrl+B)";
+    }
+    if (rightBtn) {
+      rightBtn.setAttribute("aria-pressed", String(rightClosed));
+      rightBtn.title = rightClosed ? "Show AI panel (Ctrl+J)" : "Collapse AI panel (Ctrl+J)";
+    }
+  }
+
+  function updateTopbar() {
+    const prefixEl = el("breadcrumb-prefix");
+    const colEl = el("breadcrumb-collection");
+    const colSep = el("breadcrumb-collection-sep");
+    const titleEl = el("topbar-title");
+    const chActions = el("topbar-chapter-actions");
+    if (!titleEl) return;
+    const ch = activeChapterMeta();
+    const colName = ch?.collectionTitle || window.RecallLibrary?.activeCollection?.()?.title || "";
+    const viewMeta = {
+      dashboard: { prefix: "Recall", col: "", title: "Home", showChapterActions: false },
+      library: { prefix: "Library", col: colName, title: ch ? ch.title : "Chapters", showChapterActions: Boolean(ch) },
+      reader: { prefix: "Library", col: colName, title: ch ? ch.title : "Empty Workspace", showChapterActions: Boolean(ch) },
+      learn: { prefix: "Learn", col: colName, title: ch ? ch.title : "Select a chapter", showChapterActions: Boolean(ch) },
+      practice: { prefix: "Quizzes", col: "", title: ch ? ch.title : "Mock Exams & Quizzes", showChapterActions: false },
+      flashcards: { prefix: "Flashcards", col: "", title: ch ? ch.title : "All Chapters", showChapterActions: false },
+      revise: { prefix: "Revision", col: "", title: ch ? ch.title : "Select a chapter", showChapterActions: false },
+      progress: { prefix: "Recall", col: "", title: "Progress", showChapterActions: false },
+      archive: { prefix: "Library", col: "", title: "Archive", showChapterActions: false },
+      trash: { prefix: "Library", col: "", title: "Trash", showChapterActions: false },
+      prs: { prefix: "Library", col: "", title: "Pull Requests", showChapterActions: false },
+      editor: { prefix: "Editing", col: colName, title: ch ? ch.title : "Chapter", showChapterActions: Boolean(ch) },
+      pr: { prefix: "Pull Request", col: "", title: "Review Diff", showChapterActions: false }
+    };
+    const meta = viewMeta[activeView] || viewMeta.dashboard;
+    if (prefixEl) prefixEl.textContent = meta.prefix;
+    if (colEl && colSep) {
+      const showCol = Boolean(meta.col);
+      colEl.hidden = !showCol;
+      colSep.hidden = !showCol;
+      colEl.textContent = meta.col;
+    }
+    titleEl.textContent = meta.title;
+    if (chActions) chActions.hidden = !meta.showChapterActions;
+  }
+
   function setView(view) {
-    activeView = view;
-    el("reader-view").hidden = view !== "reader";
-    el("editor-view").hidden = view !== "editor";
-    el("pr-view").hidden = view !== "pr";
-    el("edit-toggle-btn").textContent = view === "editor" ? "Reading" : "Edit";
+    if (activeView === "reader" && view !== "reader") {
+      readerScrollTop = el("reader-view")?.scrollTop || 0;
+    }
+    const normalized = view === "library" ? "reader" : view;
+    activeView = normalized;
+    ["dashboard", "progress", "archive", "trash", "prs", "learn", "practice", "flashcards", "revise", "reader", "editor", "pr"].forEach((name) => {
+      const node = el(`${name}-view`);
+      if (node) node.hidden = normalized !== name;
+    });
+    const modeNav = el("mode-nav");
+    if (modeNav) {
+      modeNav.hidden = ["progress", "archive", "trash", "prs", "pr"].includes(normalized);
+    }
+    document.querySelectorAll("[data-workspace-view]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.workspaceView === normalized);
+    });
+    el("edit-toggle-btn").textContent = normalized === "editor" ? "Reading" : "Edit";
+    updateTopbar();
+    if (window.RecallLibrary) {
+      window.RecallLibrary.updateSidebarNavActive();
+      window.RecallLibrary.renderCollectionPanel();
+      if (normalized === "reader" || normalized === "editor") {
+        window.RecallLibrary.renderChapterAttachments(activeChapterFull());
+      } else if (normalized === "archive") {
+        window.RecallLibrary.renderArchiveView();
+      } else if (normalized === "trash") {
+        window.RecallLibrary.renderTrashView();
+      } else if (normalized === "prs") {
+        window.RecallLibrary.renderPrsView();
+      }
+    }
+    if (normalized === "reader" && el("reader-view")) {
+      requestAnimationFrame(() => { el("reader-view").scrollTop = readerScrollTop; });
+    }
   }
 
   function renderSidebar() {
-    const q = searchQuery.trim().toLowerCase();
-    const totalChapters = allChapters().length;
-    let visibleChapters = 0;
-
-    const list = el("chapter-list");
-    list.innerHTML = "";
-    const sections = book.sections || [];
-    if (sections.length === 0) {
-      list.innerHTML = `<div class="muted small">No chapters yet. Upload a PDF, click + New Chapter, or add via MCP.</div>`;
-    } else {
-      for (const sec of sections) {
-        const chapters = q
-          ? (sec.chapters || []).filter((c) => c.title.toLowerCase().includes(q) || sec.title.toLowerCase().includes(q))
-          : (sec.chapters || []);
-        if (q && chapters.length === 0) continue;
-        visibleChapters += chapters.length;
-
-        const group = document.createElement("div");
-        group.className = "section-group";
-        const collapsed = !q && Boolean(prefs.collapsedSections[sec.id]);
-        const toggle = document.createElement("button");
-        toggle.type = "button";
-        toggle.className = "section-toggle";
-        toggle.innerHTML = `<span>${escapeHtml(sec.title)}</span><span>${collapsed ? "▸" : "▾"}</span>`;
-        toggle.onclick = () => {
-          prefs.collapsedSections[sec.id] = !collapsed;
-          savePrefs();
-          renderSidebar();
-        };
-        group.appendChild(toggle);
-
-        if (!collapsed) {
-          for (const ch of chapters) {
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = `chapter-item ${ch.id === prefs.activeChapterId ? "active" : ""}`;
-            btn.innerHTML = `
-              <div class="chapter-item-top">
-                <span class="chapter-item-title">${escapeHtml(ch.title)}</span>
-                ${ch.pendingPrCount > 0 ? `<span class="badge badge-amber">${ch.pendingPrCount} PR</span>` : ""}
-              </div>
-              <div class="chapter-item-meta">${escapeHtml(ch.sourcePages || "Markdown")} · ${ch.readMinutes || 1} min</div>
-            `;
-            btn.onclick = async () => {
-              prefs.activeChapterId = ch.id;
-              savePrefs();
-              await loadChapter(ch.id);
-              setView("reader");
-              el("sidebar").classList.remove("open");
-              renderAll();
-            };
-            group.appendChild(btn);
-          }
-        }
-        list.appendChild(group);
-      }
-    }
-    el("chapter-count").textContent = q ? `${visibleChapters} / ${totalChapters}` : String(totalChapters);
-
     const proposals = book.proposals || [];
     const totalPending = proposals.filter((p) => p.status === "pending").length;
-    el("pr-pending-count").textContent = String(totalPending);
-    const prList = el("pr-list");
-    prList.innerHTML = "";
-    if (proposals.length === 0) {
-      prList.innerHTML = `<div class="muted small">No Pull Requests yet.</div>`;
-    } else {
-      for (const pr of proposals.slice(0, 12)) {
-        const badgeClass = pr.status === "approved" ? "badge-approved" : (pr.status === "rejected" || pr.status === "reverted") ? "badge-rejected" : "badge-amber";
-        const item = document.createElement("button");
-        item.type = "button";
-        item.className = "pr-item";
-        item.innerHTML = `
-          <div class="chapter-item-top">
-            <span class="chapter-item-title">${escapeHtml(pr.summary)}</span>
-            <span class="badge ${badgeClass}">${escapeHtml(pr.status)}</span>
-          </div>
-          <div class="chapter-item-meta">+${pr.diff?.additions || 0} / -${pr.diff?.deletions || 0} · ${escapeHtml(pr.source || "pr")}</div>
-        `;
-        item.onclick = async () => {
-          activePrId = pr.id;
-          setView("pr");
-          el("sidebar").classList.remove("open");
-          await renderPrView();
-        };
-        prList.appendChild(item);
-      }
+    if (el("pr-pending-count")) el("pr-pending-count").textContent = String(totalPending);
+    if (window.RecallLibrary) {
+      window.RecallLibrary.renderSidebarCollections();
+      window.RecallLibrary.updateSidebarNavActive();
     }
   }
 
   function renderReader() {
     const ch = activeChapterFull();
     if (!ch) {
-      el("topbar-title").textContent = "Empty Workspace";
+      updateTopbar();
       el("chapter-meta").textContent = "Shared disk store: chapters/ · reviews/ · notes/ · quizzes/";
       el("detected-lang-badge").hidden = true;
       el("chapter-heading").textContent = "Your Recall book is ready";
@@ -683,13 +713,14 @@
 }</code></pre>
         </div>
       `;
-      el("empty-upload-btn").onclick = () => el("pdf-input").click();
-      el("empty-new-btn").onclick = () => el("new-chapter-btn").click();
+      el("empty-upload-btn").onclick = () => window.RecallLibrary ? window.RecallLibrary.openImportFirstModal() : el("pdf-input").click();
+      el("empty-new-btn").onclick = () => window.RecallLibrary ? window.RecallLibrary.openNewChapterModal() : el("new-chapter-btn").click();
+      if (window.RecallLibrary) window.RecallLibrary.renderChapterAttachments(null);
       return;
     }
 
-    el("topbar-title").textContent = ch.title;
-    el("chapter-meta").textContent = `${ch.sectionTitle || "General"} · ${ch.sourcePages || "Markdown"} · ${ch.wordCount || 0} words · ${ch.readMinutes || 1} min read`;
+    updateTopbar();
+    el("chapter-meta").textContent = `${ch.collectionTitle || ch.sectionTitle || "My Library"} · ${ch.sourcePages || "Markdown"} · ${ch.wordCount || 0} words · ${ch.readMinutes || 1} min read`;
     el("chapter-heading").textContent = ch.title;
 
     const langBadge = el("detected-lang-badge");
@@ -766,6 +797,7 @@
     } else {
       explainOut.hidden = true;
     }
+    if (window.RecallLibrary) window.RecallLibrary.renderChapterAttachments(ch);
   }
 
   async function renderPrView() {
@@ -901,12 +933,18 @@
 
   function renderAll() {
     applyTheme();
+    applyPanelLayout();
     renderSidebar();
+    updateTopbar();
+    if (window.RecallLibrary) window.RecallLibrary.renderAll();
     if (activeView === "pr") renderPrView();
-    else renderReader();
+    else if (activeView === "reader") renderReader();
     renderQuizzes();
     renderNotes();
     renderTimer();
+    if (window.RecallLearning?.refreshDashboard && (!authRequired || currentUser)) {
+      window.RecallLearning.refreshDashboard();
+    }
   }
 
   function switchTab(tabName) {
@@ -1075,7 +1113,9 @@
     }
 
     const groups = [
+      { key: "collections", label: "Collections", items: data.collections || [] },
       { key: "chapters", label: "Chapters", items: data.chapters || [] },
+      { key: "documents", label: "Files", items: data.documents || [] },
       { key: "notes", label: "Notes", items: data.notes || [] },
       { key: "quizzes", label: "Quizzes", items: data.quizzes || [] },
       { key: "proposals", label: "Pull Requests", items: data.proposals || [] }
@@ -1095,8 +1135,16 @@
       for (const item of g.items) {
         const idx = searchHitsFlat.length;
         searchHitsFlat.push({ type: g.key, item });
-        const title = g.key === "notes" ? `[${item.tag || "Note"}] ${item.chapterTitle || "General"}` : (item.title || item.summary || "Result");
-        const snippetHtml = item.snippet ? highlightText(item.snippet, item.highlights) : escapeHtml(item.text || item.sectionTitle || item.status || "");
+        const title = g.key === "notes"
+          ? `[${item.tag || "Note"}] ${item.chapterTitle || "General"}`
+          : (g.key === "documents" ? item.filename : (item.title || item.summary || "Result"));
+        const snippetHtml = item.snippet
+          ? highlightText(item.snippet, item.highlights)
+          : escapeHtml(
+              g.key === "collections"
+                ? `${item.chapterCount || 0} chapter(s)`
+                : (g.key === "documents" ? (item.sourceKind === "link" ? item.sourceUrl : item.mimeType) : (item.text || item.collectionTitle || item.sectionTitle || item.status || ""))
+            );
         html += `<button type="button" class="search-hit" data-hit-idx="${idx}"><span class="search-hit-title">${escapeHtml(title)}</span>${snippetHtml ? `<span class="search-hit-snippet">${snippetHtml}</span>` : ""}</button>`;
       }
     }
@@ -1111,12 +1159,34 @@
   async function openSearchHit(entry) {
     if (!entry) return;
     hideSearchResults();
-    if (entry.type === "chapters") {
+    if (entry.type === "collections") {
+      prefs.activeCollectionId = entry.item.id;
+      prefs.collectionPanelHidden = false;
+      savePrefs();
+      const col = (book.collections || []).find((c) => c.id === entry.item.id);
+      if (col?.chapters?.length) {
+        prefs.activeChapterId = col.chapters[0].id;
+        savePrefs();
+        await loadChapter(col.chapters[0].id);
+      }
+      setView("reader");
+      renderAll();
+    } else if (entry.type === "chapters") {
       prefs.activeChapterId = entry.item.id;
+      if (entry.item.collectionId) prefs.activeCollectionId = entry.item.collectionId;
       savePrefs();
       await loadChapter(entry.item.id);
       setView("reader");
       renderAll();
+    } else if (entry.type === "documents") {
+      if (window.RecallLibrary?.openPreviewModal) {
+        window.RecallLibrary.openPreviewModal(entry.item);
+      } else {
+        setView("reader");
+        prefs.collectionPanelHidden = false;
+        savePrefs();
+        renderAll();
+      }
     } else if (entry.type === "notes") {
       noteFilter = "all";
       document.querySelectorAll(".filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.filter === "all"));
@@ -1138,6 +1208,48 @@
 
   function wireEvents() {
     el("menu-toggle").onclick = () => el("sidebar").classList.toggle("open");
+    if (el("toggle-left-sidebar-btn")) {
+      el("toggle-left-sidebar-btn").onclick = () => {
+        prefs.leftCollapsed = !prefs.leftCollapsed;
+        savePrefs();
+        applyPanelLayout();
+      };
+    }
+    if (el("toggle-right-panel-btn")) {
+      el("toggle-right-panel-btn").onclick = () => {
+        prefs.rightCollapsed = !prefs.rightCollapsed;
+        savePrefs();
+        applyPanelLayout();
+      };
+    }
+    window.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b" && !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) {
+        e.preventDefault();
+        prefs.leftCollapsed = !prefs.leftCollapsed;
+        savePrefs();
+        applyPanelLayout();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "j" && !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) {
+        e.preventDefault();
+        prefs.rightCollapsed = !prefs.rightCollapsed;
+        savePrefs();
+        applyPanelLayout();
+      }
+    });
+    if (el("open-dashboard-btn")) {
+      el("open-dashboard-btn").onclick = () => {
+        setView("dashboard");
+        el("sidebar").classList.remove("open");
+        if (window.RecallLearning?.onViewActivated) window.RecallLearning.onViewActivated("dashboard");
+      };
+    }
+    document.querySelectorAll("[data-workspace-view]").forEach((btn) => {
+      btn.onclick = () => {
+        const target = btn.dataset.workspaceView;
+        setView(target);
+        if (target === "reader") renderReader();
+        if (window.RecallLearning?.onViewActivated) window.RecallLearning.onViewActivated(target);
+      };
+    });
     el("sync-store-btn").onclick = () => { if (syncQueue) syncQueue.flush(true); syncBook(false); };
     el("sync-queue-pill").onclick = () => { el("sync-queue-panel").hidden = !el("sync-queue-panel").hidden; };
     if (el("auth-tab-login")) el("auth-tab-login").onclick = () => setAuthMode("login");
@@ -1235,10 +1347,11 @@
         el("logout-btn").hidden = !authRequired;
         if (el("settings-btn")) el("settings-btn").hidden = !multiUserMode;
         showAuthOverlay(false);
-        setView("reader");
+        setView("dashboard");
         if (syncQueue) await syncQueue.load();
         await checkHealth();
         await syncBook(true);
+        if (window.RecallLearning?.onViewActivated) await window.RecallLearning.onViewActivated("dashboard");
         if (syncQueue) syncQueue.flush(true);
       } catch {
         errBox.textContent = "Could not reach server.";
@@ -1461,6 +1574,10 @@
     }
 
     el("new-chapter-btn").onclick = async () => {
+      if (window.RecallLibrary) {
+        window.RecallLibrary.openNewChapterModal();
+        return;
+      }
       try {
         const created = await apiPost("/api/chapters", { title: "Untitled Chapter", content: "## Notes\n\nWrite your notes here...", section_id: "general", section_title: "General" });
         prefs.activeChapterId = created.id;
@@ -1479,7 +1596,13 @@
       const ch = activeChapterFull();
       if (!ch) return;
       if (activeView === "editor") { setView("reader"); renderReader(); }
-      else { el("edit-title-input").value = ch.title; el("edit-content-input").value = ch.content; setView("editor"); }
+      else {
+        el("edit-title-input").value = ch.title;
+        el("edit-content-input").value = ch.content;
+        const stats = el("editor-word-stats");
+        if (stats) stats.textContent = `Words: ${(ch.content.match(/\S+/g) || []).length} · Characters: ${ch.content.length}`;
+        setView("editor");
+      }
     };
 
     el("save-edit-btn").onclick = async () => {
@@ -1514,20 +1637,21 @@
       const ch = activeChapterMeta();
       if (!ch) return;
       const ok = await confirmDialog({
-        title: "Delete chapter?",
-        message: `Are you sure you want to delete "${ch.title}"? This action cannot be undone.`,
-        confirmText: "Delete Chapter",
+        title: "Move chapter to Trash?",
+        message: `"${ch.title}" will be moved to Trash where you can restore it anytime. Attached source files remain safely in your Library.`,
+        confirmText: "Move to Trash",
         danger: true,
       });
       if (!ok) return;
       try {
-        await apiPost("/api/chapters/delete", { id: ch.id });
+        await apiPost("/api/chapters/delete", { id: ch.id, permanent: false });
         delete chapterCache[ch.id];
         activePrId = null;
         prefs.activeChapterId = null;
         savePrefs();
         await syncBook();
         setView("reader");
+        showToast(`Moved "${ch.title}" to Trash.`, "success");
       } catch (err) { showToast(err.message, "error"); }
     };
 
@@ -2034,6 +2158,105 @@
         escapeHtml
       });
     }
+
+    if (window.RecallLibrary) {
+      window.RecallLibrary.init({
+        el,
+        getBook: () => book,
+        getPrefs: () => prefs,
+        savePrefs,
+        apiGet,
+        apiPost,
+        apiDelete,
+        authHeaders,
+        activeChapterMeta,
+        activeChapterFull,
+        getAllChapters: allChapters,
+        loadChapter,
+        reloadActiveChapter: async () => {
+          const meta = activeChapterMeta();
+          if (meta) await loadChapter(meta.id);
+        },
+        setChapterCached: (fullCh) => {
+          if (fullCh?.id) chapterCache[fullCh.id] = fullCh;
+        },
+        selectChapter: async (chapterId, targetView = "reader") => {
+          prefs.activeChapterId = chapterId;
+          const hit = allChapters().find((c) => c.id === chapterId);
+          if (hit?.collectionId) prefs.activeCollectionId = hit.collectionId;
+          savePrefs();
+          await loadChapter(chapterId);
+          setView(targetView);
+          if (targetView === "editor") {
+            const full = chapterCache[chapterId];
+            if (full) {
+              el("edit-title-input").value = full.title;
+              el("edit-content-input").value = full.content;
+              const stats = el("editor-word-stats");
+              if (stats) stats.textContent = `Words: ${(full.content.match(/\S+/g) || []).length} · Characters: ${full.content.length}`;
+            }
+          }
+          el("sidebar").classList.remove("open");
+          renderAll();
+          if (window.RecallLearning?.onChapterChanged) window.RecallLearning.onChapterChanged(chapterId);
+        },
+        openProposal: async (prId) => {
+          activePrId = prId;
+          setView("pr");
+          el("sidebar").classList.remove("open");
+          await renderPrView();
+        },
+        setView,
+        getActiveView: () => activeView,
+        switchTab,
+        syncBook,
+        renderAll,
+        showToast,
+        confirmDialog,
+        escapeHtml
+      });
+    }
+
+    if (window.RecallLearning) {
+      window.RecallLearning.init({
+        el,
+        getPrefs: () => prefs,
+        savePrefs,
+        apiGet,
+        apiPost,
+        apiDelete,
+        activeChapterMeta,
+        activeChapterFull,
+        getAllChapters: allChapters,
+        selectChapter: async (chapterId, targetView = "learn") => {
+          prefs.activeChapterId = chapterId;
+          savePrefs();
+          await loadChapter(chapterId);
+          setView(targetView);
+          el("sidebar").classList.remove("open");
+          renderAll();
+          if (window.RecallLearning?.onViewActivated) await window.RecallLearning.onViewActivated(targetView);
+        },
+        setView,
+        getActiveView: () => activeView,
+        showToast,
+        confirmDialog,
+        escapeHtml,
+        renderMarkdown: (txt) => renderMarkdownWithToc(txt).html,
+        downloadFile,
+        speakText: async (txt) => {
+          try {
+            const split = await apiPost("/api/ai/tts-chunks", { text: String(txt || "") });
+            if (!split.chunks?.length) { showToast("Nothing to read aloud.", "error"); return; }
+            ttsChunks = split.chunks;
+            ttsLanguage = prefs.language;
+            await playTtsChunk(0);
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        }
+      });
+    }
   }
 
   function registerServiceWorker() {
@@ -2073,11 +2296,15 @@
       onSynced: () => syncBook(true)
     });
     await syncQueue.load();
+    setView(activeView);
     renderAll();
     registerServiceWorker();
     if (authed) {
       await checkHealth();
       await syncBook(true);
+      if (window.RecallLearning?.onViewActivated && activeView === "dashboard") {
+        await window.RecallLearning.onViewActivated("dashboard");
+      }
       await syncQueue.flush();
     }
   }

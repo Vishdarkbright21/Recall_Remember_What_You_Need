@@ -136,3 +136,19 @@ test("sync queue handles conflict, auth pause, dead letter, and idempotent flush
   assert.equal(sum.pending, 1);
   assert.equal(authPaused, true);
 });
+
+test("offline search includes unified collections", async () => {
+  const dbMod = require("../static/db.js");
+  const book = {
+    collections: [
+      { id: "research-methodology", title: "Research Methodology", description: "Qualitative methods", chapterCount: 4 },
+      { id: "angular", title: "Angular", description: "Frontend signals", chapterCount: 2 },
+    ],
+    notes: [],
+    quizzes: [],
+    proposals: [],
+  };
+  const res = await dbMod.searchOffline("research", book, 6);
+  assert.equal(res.collections.length, 1);
+  assert.equal(res.collections[0].title, "Research Methodology");
+});
