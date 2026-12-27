@@ -35,17 +35,18 @@
       <div id="sync-queue-panel" class="sync-queue-panel" hidden></div>
 
       <div class="sidebar-actions">
-        <button class="btn btn-primary btn-block" id="upload-pdf-btn" type="button">Upload PDF (Local)</button>
-        <input id="pdf-input" type="file" accept="application/pdf,.pdf" hidden />
+        <button class="btn btn-primary btn-block" id="upload-pdf-btn" type="button">Upload PDF / Image</button>
+        <input id="pdf-input" type="file" accept="application/pdf,image/png,image/jpeg,image/webp,.pdf,.png,.jpg,.jpeg,.webp" hidden />
         <div class="inline-controls">
-          <select id="doc-ai-type-select" class="select select-sm" aria-label="Document AI PDF type" title="PDF type for Sarvam Document AI">
+          <select id="doc-ai-type-select" class="select select-sm" aria-label="Document AI content type" title="Document type for Sarvam Document AI">
             <option value="printed">Printed</option>
             <option value="handwritten">Handwritten</option>
             <option value="mixed">Mixed</option>
           </select>
-          <button class="btn btn-secondary btn-sm" id="doc-ai-pdf-btn" type="button" style="flex:1" title="Parse scanned/handwritten/table PDFs via Sarvam Document AI into Pull Requests">Smart PDF (Doc AI)</button>
+          <button class="btn btn-secondary btn-sm" id="doc-ai-pdf-btn" type="button" style="flex:1" title="Parse scanned/handwritten/table PDFs or images via Sarvam Document AI into Pull Requests">Smart Doc AI</button>
         </div>
-        <input id="doc-ai-input" type="file" accept="application/pdf,.pdf" hidden />
+        <input id="doc-ai-input" type="file" accept="application/pdf,image/png,image/jpeg,image/webp,.pdf,.png,.jpg,.jpeg,.webp" hidden />
+        <button class="btn btn-secondary btn-block" id="doc-ai-extract-btn" type="button" title="Extract structured fields, confidence scores &amp; boxes from an image or PDF via Sarvam Document AI (sarvam-vision-v1)">Extract Image / PDF</button>
         <button class="btn btn-secondary btn-block" id="new-chapter-btn" type="button">+ New Chapter</button>
       </div>
 
@@ -511,6 +512,71 @@
         <button class="btn btn-primary btn-sm" id="confirm-ok-btn" type="button">Confirm</button>
       </div>
     </div>
+  </div>
+
+  <div id="extract-overlay" class="auth-overlay" hidden>
+    <form id="extract-form" class="auth-card extract-card" role="dialog" aria-modal="true" aria-labelledby="extract-title">
+      <div class="saved-item-row">
+        <div>
+          <div class="brand-name" id="extract-title">Extract Image / PDF</div>
+          <div class="brand-sub">Vision Markdown (<code>gemma4</code>) &amp; Doc AI (<code>sarvam-vision-v1</code>) → Pull Request</div>
+        </div>
+        <button class="icon-btn" id="extract-close-btn" type="button" aria-label="Close extract dialog">×</button>
+      </div>
+
+      <div>
+        <label class="field-label" for="extract-file-input">Image or PDF (PNG, JPEG, WebP, PDF · max 15 MB)</label>
+        <input id="extract-file-input" class="input" type="file" accept="image/png,image/jpeg,image/webp,application/pdf,.png,.jpg,.jpeg,.webp,.pdf" required />
+        <div id="extract-file-meta" class="muted tiny" hidden></div>
+      </div>
+
+      <div class="extract-grid">
+        <div>
+          <label class="field-label" for="extract-mode-select">Engine / Mode</label>
+          <select id="extract-mode-select" class="select select-sm" style="width:100%">
+            <option value="vision" selected>Vision Markdown (scanned PDF / photo)</option>
+            <option value="basic">Doc AI Extract — Basic (fields)</option>
+            <option value="advanced">Doc AI Extract — Advanced (cross-page)</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="extract-lang-select">Document Language</label>
+          <select id="extract-lang-select" class="select select-sm" style="width:100%"></select>
+        </div>
+      </div>
+
+      <div id="extract-vision-model-wrap">
+        <label class="field-label" for="extract-vision-model-select">Vision Model (<code>completions_v2</code>)</label>
+        <select id="extract-vision-model-select" class="select select-sm" style="width:100%">
+          <option value="gemma4" selected>gemma4 (Fast, verbatim Markdown)</option>
+          <option value="qwen38-27b">qwen38-27b (Balanced)</option>
+          <option value="glm5.3-flash">glm5.3-flash (Fast)</option>
+          <option value="deepseekv4.1-flash-1017">deepseekv4.1-flash-1017 (Detailed)</option>
+        </select>
+      </div>
+
+      <label class="muted small" style="display:flex;align-items:center;gap:6px">
+        <input id="extract-auto-orient" type="checkbox" checked />
+        Auto-orient rotated pages
+      </label>
+
+      <div>
+        <label class="field-label" for="extract-instructions-input">Custom Instructions <span class="muted">(optional, max 8,000 chars)</span></label>
+        <textarea id="extract-instructions-input" class="textarea extract-textarea" rows="3" maxlength="8000" placeholder="Leave blank for verbatim transcription (or default study-page fields in Doc AI Extract mode)."></textarea>
+      </div>
+
+      <div id="extract-schema-wrap" hidden>
+        <label class="field-label" for="extract-schema-input">Custom JSON Schema <span class="muted">(optional, Doc AI Extract only)</span></label>
+        <textarea id="extract-schema-input" class="textarea extract-textarea" rows="3" placeholder='{"type":"object","properties":{"title":{"type":"string","description":"Heading"}}}'></textarea>
+      </div>
+
+      <div id="extract-error" class="auth-error" hidden></div>
+
+      <div class="confirm-actions">
+        <button class="btn btn-secondary btn-sm" id="extract-cancel-btn" type="button">Cancel</button>
+        <button class="btn btn-primary btn-sm" id="extract-submit-btn" type="submit">Extract to PR</button>
+      </div>
+    </form>
   </div>
 
   <script src="/markdown.js"></script>

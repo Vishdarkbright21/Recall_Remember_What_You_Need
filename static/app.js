@@ -667,9 +667,9 @@
       el("explain-output").hidden = true;
       el("chapter-body").innerHTML = `
         <div class="empty-state-card">
-          <p><strong>No content preloaded</strong> — add your own study material via PDF, Markdown, or MCP:</p>
+          <p><strong>No content preloaded</strong> — add your own study material via PDF, image, Markdown, or MCP:</p>
           <div class="empty-actions">
-            <button class="btn btn-primary" id="empty-upload-btn" type="button">Upload PDF</button>
+            <button class="btn btn-primary" id="empty-upload-btn" type="button">Upload PDF / Image</button>
             <button class="btn btn-secondary" id="empty-new-btn" type="button">+ New Chapter</button>
           </div>
           <p class="muted small" style="margin-top:8px">Connect any MCP client to <code>mcp_server.py</code> (${escapeHtml((el("mcp-count")?.textContent || "29 MCP").replace(/MCP$/i, "tools"))} for reading, proposal-only edits, PDF import, and Sarvam AI):</p>
@@ -916,26 +916,37 @@
 
   async function handlePdfUpload(file) {
     if (!file) return;
+    const isImage = /^image\//i.test(file.type) || /\.(?:png|jpe?g|webp)$/i.test(file.name);
     const btn = el("upload-pdf-btn");
-    btn.disabled = true; btn.textContent = "Parsing PDF...";
+    btn.disabled = true; btn.textContent = isImage ? "Reading image..." : "Parsing PDF...";
     try {
       const res = await fetch("/api/pdf/parse", {
         method: "POST",
         credentials: "same-origin",
-        headers: authHeaders({ "Content-Type": "application/pdf", "X-Filename": encodeURIComponent(file.name), "X-Pages-Per-Chapter": "3" }),
+        headers: authHeaders({
+          "Content-Type": file.type || (isImage ? "application/octet-stream" : "application/pdf"),
+          "X-Filename": encodeURIComponent(file.name),
+          "X-Language": encodeURIComponent(prefs.language || "en-IN"),
+          "X-Pages-Per-Chapter": "3"
+        }),
         body: await file.arrayBuffer()
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "PDF parsing failed.");
+      if (!res.ok) { handleApiCodeError(data, res.status); throw new Error(data.error || "Upload parsing failed."); }
       if (data.chapters?.length) prefs.activeChapterId = data.chapters[0].id;
       savePrefs();
       await syncBook();
       setView("reader");
-      showToast(`Imported ${data.chapter_count} chapter(s) into chapters/pdf-imports/.`, "success");
+      const msg = data.is_image
+        ? `Image extracted via ${data.model || "Vision OCR"} and saved as a chapter.`
+        : (data.ocr_fallback
+            ? `Scanned PDF detected — imported ${data.pages_read || 1} page(s) via ${data.model || "Vision OCR"}.`
+            : `Imported ${data.chapter_count} chapter(s) into chapters/pdf-imports/.`);
+      showToast(msg, "success");
     } catch (err) {
       showToast(err.message, "error");
     } finally {
-      btn.disabled = false; btn.textContent = "Upload PDF"; el("pdf-input").value = "";
+      btn.disabled = false; btn.textContent = "Upload PDF / Image"; el("pdf-input").value = "";
     }
   }
 
@@ -1281,7 +1292,7 @@
           method: "POST",
           credentials: "same-origin",
           headers: authHeaders({
-            "Content-Type": "application/pdf",
+            "Content-Type": file.type || "application/octet-stream",
             "X-Filename": encodeURIComponent(file.name),
             "X-Language": encodeURIComponent(prefs.language),
             "X-Doc-Type": encodeURIComponent(el("doc-ai-type-select").value),
@@ -1301,9 +1312,153 @@
       } catch (err) {
         showToast(err.message, "error");
       } finally {
-        btn.disabled = false; btn.textContent = "Smart PDF (Doc AI)"; el("doc-ai-input").value = "";
+        btn.disabled = false; btn.textContent = "Smart Doc AI"; el("doc-ai-input").value = "";
       }
     };
+
+    const extractOverlay = el("extract-overlay");
+    let extractBusy = false;
+    function readFileAsBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const out = String(reader.result || "");
+          const comma = out.indexOf(",");
+          resolve(comma >= 0 ? out.slice(comma + 1) : out);
+        };
+        reader.onerror = () => reject(new Error("Could not read selected file."));
+        reader.readAsDataURL(file);
+      });
+    }
+    function closeExtractModal() {
+      if (extractBusy || !extractOverlay) return;
+      extractOverlay.hidden = true;
+    }
+    function syncExtractModeUi() {
+      const isVision = (el("extract-mode-select")?.value || "vision") === "vision";
+      const visionWrap = el("extract-vision-model-wrap");
+      const schemaWrap = el("extract-schema-wrap");
+      if (visionWrap) visionWrap.hidden = !isVision;
+      if (schemaWrap) schemaWrap.hidden = isVision;
+    }
+    if (el("doc-ai-extract-btn") && extractOverlay) {
+      el("extract-mode-select").onchange = syncExtractModeUi;
+      el("doc-ai-extract-btn").onclick = () => {
+        const langSelect = el("extract-lang-select");
+        if (langSelect) {
+          langSelect.innerHTML = languages.map((l) => `<option value="${escapeHtml(l.code)}">${escapeHtml(l.label)}</option>`).join("");
+          langSelect.value = prefs.language || "en-IN";
+        }
+        syncExtractModeUi();
+        el("extract-error").hidden = true;
+        el("extract-error").textContent = "";
+        extractOverlay.hidden = false;
+      };
+      el("extract-close-btn").onclick = closeExtractModal;
+      el("extract-cancel-btn").onclick = closeExtractModal;
+      extractOverlay.addEventListener("click", (e) => {
+        if (e.target === extractOverlay) closeExtractModal();
+      });
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !extractOverlay.hidden) closeExtractModal();
+      });
+      el("extract-file-input").onchange = (e) => {
+        const file = e.target.files?.[0];
+        const meta = el("extract-file-meta");
+        if (!file) { meta.hidden = true; meta.textContent = ""; return; }
+        const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+        meta.textContent = `${file.name} (${sizeMb} MB)`;
+        meta.hidden = false;
+      };
+      el("extract-form").onsubmit = async (e) => {
+        e.preventDefault();
+        if (extractBusy) return;
+        const errBox = el("extract-error");
+        errBox.hidden = true;
+        errBox.textContent = "";
+        const file = el("extract-file-input").files?.[0];
+        if (!file) {
+          errBox.textContent = "Choose a PNG, JPEG, WebP image, or PDF first.";
+          errBox.hidden = false;
+          return;
+        }
+        if (file.size > 15 * 1024 * 1024) {
+          errBox.textContent = "File exceeds the 15 MB limit.";
+          errBox.hidden = false;
+          return;
+        }
+        const selectedMode = el("extract-mode-select").value || "vision";
+        const isVision = selectedMode === "vision";
+        const rawSchema = isVision ? "" : el("extract-schema-input").value.trim();
+        if (rawSchema) {
+          try {
+            const parsed = JSON.parse(rawSchema);
+            if (!parsed || typeof parsed !== "object" || parsed.type !== "object" || !parsed.properties || typeof parsed.properties !== "object" || !Object.keys(parsed.properties).length) {
+              throw new Error('Schema root must be {"type": "object", "properties": {...}}.');
+            }
+          } catch (schemaErr) {
+            errBox.textContent = `Invalid JSON schema: ${schemaErr.message}`;
+            errBox.hidden = false;
+            return;
+          }
+        }
+        const submitBtn = el("extract-submit-btn");
+        extractBusy = true;
+        submitBtn.disabled = true;
+        submitBtn.textContent = isVision ? "Reading pages..." : "Extracting...";
+        try {
+          const dataBase64 = await readFileAsBase64(file);
+          const payload = {
+            filename: file.name,
+            language: el("extract-lang-select").value || prefs.language || "en-IN",
+            mode: selectedMode,
+            auto_orient: Boolean(el("extract-auto-orient").checked),
+            data_base64: dataBase64
+          };
+          if (isVision) {
+            payload.vision_model = el("extract-vision-model-select")?.value || "gemma4";
+          }
+          const rawInstructions = el("extract-instructions-input").value.trim();
+          if (rawInstructions) payload.instructions = rawInstructions;
+          if (rawSchema) payload.schema = rawSchema;
+
+          const res = await fetch("/api/ai/doc-ai/extract", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify(payload)
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            handleApiCodeError(data, res.status);
+            throw new Error(data.error || "Sarvam Doc AI extraction failed.");
+          }
+          extractOverlay.hidden = true;
+          el("extract-form").reset();
+          syncExtractModeUi();
+          el("extract-file-meta").hidden = true;
+          el("extract-file-meta").textContent = "";
+          await syncBook();
+          if (data.proposals?.length) {
+            activePrId = data.proposals[0].id;
+            setView("pr");
+            await renderPrView();
+          }
+          const note = typeof data.avg_confidence === "number"
+            ? ` (${(data.avg_confidence * 100).toFixed(1)}% avg confidence)`
+            : (data.pages_read ? ` (${data.pages_read} page(s) via ${data.model})` : "");
+          showToast(`Extracted to PR for review${note}.`, "success");
+        } catch (err) {
+          errBox.textContent = err.message || "Extraction failed.";
+          errBox.hidden = false;
+          showToast(err.message || "Extraction failed.", "error");
+        } finally {
+          extractBusy = false;
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Extract to PR";
+        }
+      };
+    }
 
     el("new-chapter-btn").onclick = async () => {
       try {

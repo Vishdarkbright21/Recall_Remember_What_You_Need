@@ -16,7 +16,14 @@ import sarvam_service
 from auth import SESSION_COOKIE_NAME, SlidingWindowRateLimiter
 from crypto_vault import VaultConfigError, is_master_key_configured
 from diff_utils import compute_line_diff
-from document_ai_service import parse_pdf_with_doc_ai
+from document_ai_service import (
+    DEFAULT_VISION_MODEL,
+    MAX_EXTRACT_BYTES,
+    detect_doc_ai_mime,
+    extract_with_doc_ai,
+    extract_with_vision_v2,
+    parse_pdf_with_doc_ai,
+)
 from env_config import load_env
 from mcp_server import TOOLS as MCP_TOOLS
 from pdf_service import MAX_PDF_BYTES, extract_chapters_from_pdf
@@ -727,37 +734,123 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 mode = str(body.get("mode") or "direct")
                 persist = body.get("persist", True)
                 pages_per = int(body.get("pages_per_chapter") or 3)
-                pdf_bytes = _decode_b64_payload(str(body.get("data_base64") or ""), MAX_PDF_BYTES, "PDF")
+                lang = str(body.get("language") or "en-IN")
+                pdf_bytes = _decode_b64_payload(str(body.get("data_base64") or ""), MAX_PDF_BYTES, "PDF/Image")
             else:
                 filename = _sanitize_label(unquote(request.headers.get("x-filename") or "upload.pdf"), "upload.pdf")
                 mode = request.headers.get("x-mode") or "direct"
                 persist = (request.headers.get("x-persist") or "1") != "0"
                 pages_per = int(request.headers.get("x-pages-per-chapter") or 3)
+                lang = unquote(request.headers.get("x-language") or "en-IN")
                 pdf_bytes = await request.body()
                 if not pdf_bytes or len(pdf_bytes) > MAX_PDF_BYTES:
-                    raise ValueError("Invalid or oversized PDF file.")
+                    raise ValueError("Invalid or oversized PDF/image file.")
 
-            extracted = await run_in_threadpool(lambda: extract_chapters_from_pdf(pdf_bytes, filename=filename, pages_per_chapter=pages_per))
+            mime_type = detect_doc_ai_mime(pdf_bytes)
+            ocr_meta: Optional[Dict[str, Any]] = None
+            if mime_type.startswith("image/"):
+                try:
+                    key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
+                except MissingApiKeyError as key_err:
+                    raise MissingApiKeyError(
+                        "Image OCR requires your Sarvam API key. Add it in Settings to extract text from images."
+                    ) from key_err
+                vision = await run_in_threadpool(
+                    lambda: _run_with_user_key(
+                        key,
+                        lambda: extract_with_vision_v2(
+                            pdf_bytes,
+                            filename=filename,
+                            language=lang,
+                            vision_model=DEFAULT_VISION_MODEL,
+                        ),
+                    )
+                )
+                draft_items = [{
+                    "title": vision["title"],
+                    "content": vision["markdown"],
+                    "source_pages": "Vision OCR (Image)",
+                }]
+                ocr_meta = {
+                    "ocr_fallback": True,
+                    "is_image": True,
+                    "mime_type": mime_type,
+                    "engine": vision.get("engine", "vision-v2"),
+                    "model": vision.get("model", DEFAULT_VISION_MODEL),
+                    "pages_read": int(vision.get("pages_read") or 1),
+                    "page_modes": vision.get("page_modes") or ["scanned-vision"],
+                }
+            else:
+                try:
+                    extracted = await run_in_threadpool(lambda: extract_chapters_from_pdf(pdf_bytes, filename=filename, pages_per_chapter=pages_per))
+                    draft_items = [{"title": c.title, "content": c.content, "source_pages": c.source_pages} for c in extracted]
+                except ValueError as pdf_err:
+                    if "no selectable text found" not in str(pdf_err).lower():
+                        raise
+                    try:
+                        key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
+                    except MissingApiKeyError as key_err:
+                        raise MissingApiKeyError(
+                            "This PDF is scanned (no text layer). Add your Sarvam API key in Settings for automatic Vision OCR."
+                        ) from key_err
+                    vision = await run_in_threadpool(
+                        lambda: _run_with_user_key(
+                            key,
+                            lambda: extract_with_vision_v2(
+                                pdf_bytes,
+                                filename=filename,
+                                language=lang,
+                                vision_model=DEFAULT_VISION_MODEL,
+                            ),
+                        )
+                    )
+                    pages_read = int(vision.get("pages_read") or 1)
+                    draft_items = [{
+                        "title": vision["title"],
+                        "content": vision["markdown"],
+                        "source_pages": f"Vision OCR ({pages_read}p)",
+                    }]
+                    ocr_meta = {
+                        "ocr_fallback": True,
+                        "is_image": False,
+                        "mime_type": mime_type,
+                        "engine": vision.get("engine", "vision-v2"),
+                        "model": vision.get("model", DEFAULT_VISION_MODEL),
+                        "pages_read": pages_read,
+                        "page_modes": vision.get("page_modes") or [],
+                    }
+
             st = get_store()
             if not persist:
-                return {"chapter_count": len(extracted), "chapters": [{"title": c.title, "content": c.content, "sourcePages": c.source_pages} for c in extracted]}
+                payload = {"chapter_count": len(draft_items), "chapters": [{"title": c["title"], "content": c["content"], "sourcePages": c["source_pages"]} for c in draft_items]}
+                return {**payload, **ocr_meta} if ocr_meta else payload
             if mode == "review":
                 proposals = [
-                    st.propose_new_chapter(user["user_id"], c.title, c.content, section_id="pdf-imports", section_title="PDF Imports", source="pdf")
-                    for c in extracted
+                    st.propose_new_chapter(
+                        user["user_id"],
+                        c["title"],
+                        c["content"],
+                        section_id="pdf-imports",
+                        section_title="PDF Imports",
+                        source="doc-ai-vision" if ocr_meta else "pdf",
+                    )
+                    for c in draft_items
                 ]
-                return {"proposal_count": len(proposals), "proposals": proposals}
-            bulk_items = [{"title": c.title, "content": c.content, "source_pages": c.source_pages} for c in extracted]
+                payload = {"proposal_count": len(proposals), "proposals": proposals}
+                return {**payload, **ocr_meta} if ocr_meta else payload
             if hasattr(st, "create_chapters_bulk"):
                 saved = await run_in_threadpool(
-                    lambda: st.create_chapters_bulk(user["user_id"], bulk_items, section_id="pdf-imports", section_title="PDF Imports")
+                    lambda: st.create_chapters_bulk(user["user_id"], draft_items, section_id="pdf-imports", section_title="PDF Imports")
                 )
             else:
                 saved = [
-                    st.create_chapter(user["user_id"], c.title, c.content, section_id="pdf-imports", section_title="PDF Imports", source_pages=c.source_pages)
-                    for c in extracted
+                    st.create_chapter(user["user_id"], c["title"], c["content"], section_id="pdf-imports", section_title="PDF Imports", source_pages=c["source_pages"])
+                    for c in draft_items
                 ]
-            return {"chapter_count": len(saved), "chapters": saved}
+            payload = {"chapter_count": len(saved), "chapters": saved}
+            return {**payload, **ocr_meta} if ocr_meta else payload
+        except HTTPException:
+            raise
         except Exception as exc:
             return _map_exception(exc)
 
@@ -792,20 +885,127 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 filename = _sanitize_label(str(body.get("filename") or "upload.pdf"), "upload.pdf")
                 lang = str(body.get("language") or "en-IN")
                 doc_type = str(body.get("content_type") or "printed")
-                pdf_bytes = _decode_b64_payload(str(body.get("data_base64") or ""), MAX_PDF_BYTES, "PDF")
+                pdf_bytes = _decode_b64_payload(str(body.get("data_base64") or ""), MAX_PDF_BYTES, "PDF/Image")
             else:
                 filename = _sanitize_label(unquote(request.headers.get("x-filename") or "upload.pdf"), "upload.pdf")
                 lang = unquote(request.headers.get("x-language") or "en-IN")
                 doc_type = unquote(request.headers.get("x-doc-type") or "printed")
                 pdf_bytes = await request.body()
                 if not pdf_bytes or len(pdf_bytes) > MAX_PDF_BYTES:
-                    raise ValueError("Invalid or oversized PDF file.")
+                    raise ValueError("Invalid or oversized PDF/image file.")
             parsed = await run_in_threadpool(lambda: _run_with_user_key(key, lambda: parse_pdf_with_doc_ai(pdf_bytes, filename=filename, language=lang, content_type=doc_type)))
             proposals = [
                 get_store().propose_new_chapter(user["user_id"], c["title"], c["content"], section_id="pdf-imports", section_title="PDF Imports", source="doc-ai")
                 for c in (parsed.get("chapters") or [])
             ]
             return {"proposal_count": len(proposals), "proposals": proposals}
+        except HTTPException:
+            raise
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/ai/doc-ai/extract")
+    async def api_doc_ai_extract(request: Request, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
+            ctype = (request.headers.get("content-type") or "").lower()
+            instructions: Optional[str] = None
+            schema: Optional[Any] = None
+            vision_model = DEFAULT_VISION_MODEL
+            auto_orient = True
+            if "application/json" in ctype:
+                body = await _json_body(request)
+                filename = _sanitize_label(str(body.get("filename") or "upload.png"), "upload.png")
+                lang = str(body.get("language") or "en-IN")
+                mode = str(body.get("mode") or "basic")
+                if body.get("vision_model"):
+                    vision_model = str(body.get("vision_model")).strip()
+                raw_instr = body.get("instructions")
+                if isinstance(raw_instr, str) and raw_instr.strip():
+                    instructions = raw_instr
+                raw_schema = body.get("schema")
+                if raw_schema is not None and str(raw_schema).strip() != "":
+                    schema = raw_schema
+                if "auto_orient" in body:
+                    auto_orient = bool(body.get("auto_orient"))
+                file_bytes = _decode_b64_payload(str(body.get("data_base64") or ""), MAX_EXTRACT_BYTES, "Image/PDF")
+            else:
+                filename = _sanitize_label(unquote(request.headers.get("x-filename") or "upload.png"), "upload.png")
+                lang = unquote(request.headers.get("x-language") or "en-IN")
+                mode = unquote(request.headers.get("x-extract-mode") or "basic")
+                hdr_vmodel = unquote(request.headers.get("x-vision-model") or "").strip()
+                if hdr_vmodel:
+                    vision_model = hdr_vmodel
+                hdr_instr = unquote(request.headers.get("x-instructions") or "").strip()
+                if hdr_instr:
+                    instructions = hdr_instr
+                hdr_schema = unquote(request.headers.get("x-schema") or "").strip()
+                if hdr_schema:
+                    schema = hdr_schema
+                if request.headers.get("x-auto-orient") in ("0", "false", "no"):
+                    auto_orient = False
+                file_bytes = await request.body()
+                if not file_bytes or len(file_bytes) > MAX_EXTRACT_BYTES:
+                    raise ValueError("Invalid or oversized file (max 15 MB).")
+
+            if mode == "vision":
+                extracted = await run_in_threadpool(
+                    lambda: _run_with_user_key(
+                        key,
+                        lambda: extract_with_vision_v2(
+                            file_bytes,
+                            filename=filename,
+                            language=lang,
+                            vision_model=vision_model,
+                            instructions=instructions,
+                            auto_orient=auto_orient,
+                        ),
+                    )
+                )
+            else:
+                extracted = await run_in_threadpool(
+                    lambda: _run_with_user_key(
+                        key,
+                        lambda: extract_with_doc_ai(
+                            file_bytes,
+                            filename=filename,
+                            language=lang,
+                            mode=mode,
+                            instructions=instructions,
+                            schema=schema,
+                            auto_orient=auto_orient,
+                        ),
+                    )
+                )
+            proposal = await run_in_threadpool(
+                lambda: get_store().propose_new_chapter(
+                    user["user_id"],
+                    extracted["title"],
+                    extracted["markdown"],
+                    section_id="extracted-scans",
+                    section_title="Extracted Scans",
+                    source="doc-ai-vision" if mode == "vision" else "doc-ai-extract",
+                )
+            )
+            return {
+                "proposal_count": 1,
+                "proposals": [proposal],
+                "job_id": extracted["job_id"],
+                "engine": extracted.get("engine", "doc-ai-extract"),
+                "model": extracted["model"],
+                "mode": extracted["mode"],
+                "mime_type": extracted["mime_type"],
+                "language_code": extracted["language_code"],
+                "pages_read": extracted.get("pages_read"),
+                "page_modes": extracted.get("page_modes"),
+                "avg_confidence": extracted["avg_confidence"],
+                "field_annotations": extracted["field_annotations"],
+                "result": extracted["result"],
+                "annotations": extracted["annotations"],
+                "source_map": extracted.get("source_map"),
+                "usage": extracted.get("usage"),
+                "generated_schema": extracted.get("generated_schema"),
+            }
         except HTTPException:
             raise
         except Exception as exc:
