@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Iterator, Optional
 
 ROOT_DIR = Path(__file__).resolve().parent
 CACHE_DIR = ROOT_DIR / "cache"
@@ -20,6 +20,12 @@ DEFAULT_IDEMPOTENCY_TTL_SEC = 7 * 24 * 3600
 
 _LOCK = threading.RLock()
 _GLOBAL_CACHE_DISABLED: ContextVar[bool] = ContextVar("recall_global_cache_disabled", default=False)
+_CUSTOM_CACHE_GET: ContextVar[Optional[Callable[[str], Optional[Dict[str, Any]]]]] = ContextVar(
+    "recall_custom_cache_get", default=None
+)
+_CUSTOM_CACHE_SET: ContextVar[Optional[Callable[..., None]]] = ContextVar(
+    "recall_custom_cache_set", default=None
+)
 
 
 @contextmanager
@@ -29,6 +35,21 @@ def disable_global_cache() -> Iterator[None]:
         yield
     finally:
         _GLOBAL_CACHE_DISABLED.reset(tok)
+
+
+@contextmanager
+def use_custom_cache(
+    getter: Callable[[str], Optional[Dict[str, Any]]],
+    setter: Callable[..., None],
+) -> Iterator[None]:
+    """Route get_json/set_json to a tenant-scoped cache (e.g. Postgres per-user ai_cache)."""
+    tok_get = _CUSTOM_CACHE_GET.set(getter)
+    tok_set = _CUSTOM_CACHE_SET.set(setter)
+    try:
+        yield
+    finally:
+        _CUSTOM_CACHE_GET.reset(tok_get)
+        _CUSTOM_CACHE_SET.reset(tok_set)
 
 
 def _now() -> float:
@@ -102,6 +123,12 @@ def _unlink_safe(path_str: Optional[str]) -> None:
 
 
 def get_json(cache_key: str) -> Optional[Dict[str, Any]]:
+    custom_get = _CUSTOM_CACHE_GET.get()
+    if custom_get is not None:
+        try:
+            return custom_get(cache_key)
+        except Exception:
+            return None
     if _GLOBAL_CACHE_DISABLED.get():
         return None
     now = _now()
@@ -141,6 +168,13 @@ def set_json(
     ttl_sec: float = 30 * 24 * 3600,
     max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> None:
+    custom_set = _CUSTOM_CACHE_SET.get()
+    if custom_set is not None:
+        try:
+            custom_set(cache_key, endpoint, model, payload, ttl_sec=ttl_sec)
+        except Exception:
+            pass
+        return
     if _GLOBAL_CACHE_DISABLED.get():
         return
     now = _now()

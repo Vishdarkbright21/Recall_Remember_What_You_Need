@@ -43,9 +43,11 @@ from sarvam_service import (
     TRANSLATE_STYLES,
     TTS_MODEL,
     TTS_VOICES,
+    assemble_translated_document,
     chunk_text,
     explain_chapter,
     generate_quiz,
+    get_translation_capabilities,
     grade_spoken_answer,
     identify_text_language,
     list_token_factory_models,
@@ -318,11 +320,20 @@ class RecallHandler(BaseHTTPRequestHandler):
                         "pending_proposals": len(store.list_proposals(status="pending")),
                         "api_key_configured": has_api_key(),
                         "languages": languages,
+                        "translate_capabilities": get_translation_capabilities(),
                         "voices": TTS_VOICES,
                         "translate_styles": [{"code": k, "label": v["label"]} for k, v in TRANSLATE_STYLES.items()],
                         "cache": ai_cache.stats(),
                     },
                 )
+                return
+
+            if path == "/api/ai/translate/languages":
+                info = self.auth.authenticate_headers(self.headers)
+                if info["auth_required"] and not info["authenticated"]:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Authentication required.", "authRequired": True})
+                    return
+                self._send_json(HTTPStatus.OK, get_translation_capabilities())
                 return
 
             if path == "/api/auth/me":
@@ -600,7 +611,7 @@ class RecallHandler(BaseHTTPRequestHandler):
                 body = self._read_json(max_bytes)
                 chapter_id = str(body.get("chapter_id", "")).strip()
                 title = str(body.get("title", "")).strip() or "Untitled Chapter"
-                content = str(body.get("content", "")).strip()
+                content = str(body.get("content", ""))
                 base_sha = None
                 if chapter_id:
                     ch = store.read_chapter(chapter_id)
@@ -610,16 +621,44 @@ class RecallHandler(BaseHTTPRequestHandler):
                 target_language = str(body.get("target_language", "hi-IN"))
                 source_language = str(body.get("source_language", "auto"))
                 style = str(body.get("style", "formal"))
+                model_opt = str(body.get("model", "") or "").strip() or None
+                numerals_format = str(body.get("numerals_format", "") or "").strip() or None
+                output_script = str(body.get("output_script", "") or "").strip() or None
+                preserve_markdown = bool(body.get("preserve_markdown", True))
+                plan_only = bool(body.get("plan_only", False))
+                assemble_only = bool(body.get("assemble_only", False))
+                raw_chunk_index = body.get("chunk_index")
+                chunk_index = int(raw_chunk_index) if raw_chunk_index is not None else None
                 create_pr = bool(body.get("create_pr", True))
-                result = translate_chapter(
-                    title,
-                    content,
-                    target_language=target_language,
-                    source_language=source_language,
-                    style=style,
-                    force_refresh=bool(body.get("force_refresh", False)),
-                )
-                if chapter_id and create_pr:
+                if assemble_only:
+                    result = assemble_translated_document(
+                        title,
+                        content,
+                        body.get("translated_segments") or {},
+                        target_language=target_language,
+                        source_language_code=str(body.get("source_language_code") or source_language or "en-IN"),
+                        style=style,
+                        model=model_opt,
+                        numerals_format=numerals_format,
+                        output_script=output_script,
+                        preserve_markdown=preserve_markdown,
+                    )
+                else:
+                    result = translate_chapter(
+                        title,
+                        content,
+                        target_language=target_language,
+                        source_language=source_language,
+                        style=style,
+                        model=model_opt,
+                        numerals_format=numerals_format,
+                        output_script=output_script,
+                        preserve_markdown=preserve_markdown,
+                        plan_only=plan_only,
+                        chunk_index=chunk_index,
+                        force_refresh=bool(body.get("force_refresh", False)),
+                    )
+                if chapter_id and create_pr and not plan_only and chunk_index is None:
                     saved_pr = store.propose_chapter_edit(
                         chapter_id=chapter_id,
                         proposed_content=result["proposed_content"],

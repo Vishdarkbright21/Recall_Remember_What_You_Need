@@ -34,7 +34,10 @@
       collectionPanelHidden: false,
       collapsedSections: {},
       readerMode: "original",
-      translateStyle: "code-mixed",
+      translateStyle: "formal",
+      translateTargetLanguage: "hi-IN",
+      translateSourceLanguage: "auto",
+      translateNumerals: "international",
       speaker: "ritu_hi_edtech",
       pace: "1.0",
       model: "sarvam-105b",
@@ -150,6 +153,7 @@
     if (window.RecallExtensions?.reset) window.RecallExtensions.reset();
     if (window.RecallLearning?.reset) window.RecallLearning.reset();
     if (window.RecallLibrary?.reset) window.RecallLibrary.reset();
+    if (window.RecallTranslate?.closeStudio) window.RecallTranslate.closeStudio();
     book = {
       defaultCollectionId: "my-library",
       collections: [],
@@ -283,9 +287,10 @@
   function populateLanguages() {
     const select = el("language-select");
     select.innerHTML = languages.map((l) => `<option value="${escapeHtml(l.code)}">${escapeHtml(l.label)}</option>`).join("");
-    select.value = prefs.language;
-    el("translate-style-select").value = prefs.translateStyle || "code-mixed";
+    select.value = languages.some((l) => l.code === prefs.language) ? prefs.language : (languages[0]?.code || "en-IN");
+    if (el("translate-style-select")) el("translate-style-select").value = prefs.translateStyle || "formal";
     el("pace-select").value = prefs.pace || "1.0";
+    if (window.RecallTranslate?.syncQuickSelectors) window.RecallTranslate.syncQuickSelectors();
     populateVoices(true);
   }
 
@@ -310,9 +315,15 @@
     }
   }
 
-  function translationKey(ch) {
+  function effectiveTranslateTarget() {
+    return prefs.translateTargetLanguage || (prefs.language && prefs.language !== "en-IN" ? prefs.language : "hi-IN");
+  }
+
+  function translationKey(ch, targetLang = null, style = null) {
     if (!ch) return "";
-    return `tr::${ch.id}::${ch.base_sha256 || ""}::${prefs.language}::${prefs.translateStyle || "code-mixed"}`;
+    const tgt = targetLang || effectiveTranslateTarget();
+    const st = style || prefs.translateStyle || "formal";
+    return `tr::${ch.id}::${ch.base_sha256 || ""}::${tgt}::${st}`;
   }
 
   function explanationKey(ch) {
@@ -505,6 +516,9 @@
       if (Array.isArray(data.languages) && data.languages.length > 0) {
         languages = data.languages;
         populateLanguages();
+      }
+      if (data.translate_capabilities && window.RecallTranslate?.setCapabilities) {
+        window.RecallTranslate.setCapabilities(data.translate_capabilities);
       }
       if (Array.isArray(data.voices) && data.voices.length > 0) {
         voices = data.voices;
@@ -738,23 +752,33 @@
     article?.classList.toggle("wide-split", mode === "split");
 
     const { html: origHtml, toc } = renderMarkdownWithToc(ch.content);
-    const langLabel = languages.find((l) => l.code === prefs.language)?.label || prefs.language;
+    const tgtCode = effectiveTranslateTarget();
+    const tgtMeta = window.RecallTranslate?.findLang ? window.RecallTranslate.findLang(tgtCode) : null;
+    const langLabel = tgtMeta?.label || languages.find((l) => l.code === tgtCode)?.label || tgtCode;
+    const rtlAttr = tgtMeta?.rtl ? ` dir="rtl"` : "";
 
     if (mode === "original") {
       el("chapter-body").innerHTML = origHtml;
     } else if (mode === "translated") {
       if (cachedTr) {
-        el("chapter-body").innerHTML = `<div class="muted tiny" style="margin-bottom:10px">Cached translation: ${escapeHtml(cachedTr.languageLabel)} · ${escapeHtml(cachedTr.styleLabel || "")} (${escapeHtml(cachedTr.model || "")})</div>${renderMarkdownWithToc(cachedTr.text).html}`;
+        el("chapter-body").innerHTML = `<div class="muted tiny" style="margin-bottom:10px">Cached translation: ${escapeHtml(cachedTr.languageLabel)} · ${escapeHtml(cachedTr.styleLabel || "")} (${escapeHtml(cachedTr.model || "")}) · <button class="link-btn" id="open-studio-inline-btn" type="button">Compare / Edit / Save</button></div><div${rtlAttr}>${renderMarkdownWithToc(cachedTr.text).html}</div>`;
+        if (el("open-studio-inline-btn")) {
+          el("open-studio-inline-btn").onclick = () => window.RecallTranslate?.openTranslateStudio({ scope: "chapter", chapter: ch, useChapterId: true, initialTranslatedText: cachedTr.text, targetLanguage: tgtCode });
+        }
       } else {
-        el("chapter-body").innerHTML = `<div class="empty-state-card"><p>No cached <strong>${escapeHtml(langLabel)}</strong> translation yet (0 API calls made automatically).</p><div class="empty-actions"><button class="btn btn-primary" id="inline-translate-btn" type="button">Translate Now (${escapeHtml(langLabel)})</button></div></div>`;
+        el("chapter-body").innerHTML = `<div class="empty-state-card"><p>No cached <strong>${escapeHtml(langLabel)}</strong> translation yet (0 API calls made automatically).</p><div class="empty-actions"><button class="btn btn-primary" id="inline-translate-btn" type="button">Translate Now (${escapeHtml(langLabel)})</button><button class="btn btn-secondary" id="open-studio-inline-btn" type="button">Open Translate Studio</button></div></div>`;
         el("inline-translate-btn").onclick = () => runTranslateForView(ch);
+        if (el("open-studio-inline-btn")) el("open-studio-inline-btn").onclick = () => window.RecallTranslate?.openTranslateStudio({ scope: "chapter", chapter: ch, useChapterId: true, targetLanguage: tgtCode });
       }
     } else {
       const rightPane = cachedTr
-        ? `<div class="split-pane-label">${escapeHtml(cachedTr.languageLabel)} · ${escapeHtml(cachedTr.styleLabel || "")}</div>${renderMarkdownWithToc(cachedTr.text).html}`
+        ? `<div class="split-pane-label">${escapeHtml(cachedTr.languageLabel)} · ${escapeHtml(cachedTr.styleLabel || "")} <button class="link-btn" id="open-studio-inline-btn" type="button" style="float:right">Edit / Save</button></div><div${rtlAttr}>${renderMarkdownWithToc(cachedTr.text).html}</div>`
         : `<div class="split-pane-label">${escapeHtml(langLabel)}</div><p class="muted small">Not translated yet. Click below only when you want to call Sarvam Translate.</p><button class="btn btn-primary btn-sm" id="inline-translate-btn" type="button">Translate Now</button>`;
       el("chapter-body").innerHTML = `<div class="split-grid"><div class="split-pane"><div class="split-pane-label">Original</div>${origHtml}</div><div class="split-pane">${rightPane}</div></div>`;
       if (el("inline-translate-btn")) el("inline-translate-btn").onclick = () => runTranslateForView(ch);
+      if (el("open-studio-inline-btn")) {
+        el("open-studio-inline-btn").onclick = () => window.RecallTranslate?.openTranslateStudio({ scope: "chapter", chapter: ch, useChapterId: true, initialTranslatedText: cachedTr?.text || "", targetLanguage: tgtCode });
+      }
     }
 
     el("chapter-body").querySelectorAll("[data-copy-code]").forEach((btn) => {
@@ -896,7 +920,17 @@
       const tagCls = tag === "Goal" ? "badge-goal" : tag === "Mistake" ? "badge-mistake" : "badge-offline";
       const card = document.createElement("div");
       card.className = `saved-item ${note.pinned ? "note-pinned" : ""}`;
-      card.innerHTML = `<div class="saved-item-row"><span class="badge ${tagCls}">${escapeHtml(tag)}</span><div style="display:flex;gap:8px"><button class="link-btn" data-pin type="button">${note.pinned ? "Unpin" : "Pin"}</button><button class="link-btn danger-text" data-del type="button">Delete</button></div></div><div>${escapeHtml(note.text)}</div><div class="muted tiny">${escapeHtml(note.chapterTitle || "General")} · ${escapeHtml(formatTime(note.createdAt))}</div>`;
+      card.innerHTML = `<div class="saved-item-row"><span class="badge ${tagCls}">${escapeHtml(tag)}</span><div style="display:flex;gap:8px"><button class="link-btn" data-translate-note type="button">Translate</button><button class="link-btn" data-pin type="button">${note.pinned ? "Unpin" : "Pin"}</button><button class="link-btn danger-text" data-del type="button">Delete</button></div></div><div>${escapeHtml(note.text)}</div><div class="muted tiny">${escapeHtml(note.chapterTitle || "General")} · ${escapeHtml(formatTime(note.createdAt))}</div>`;
+      card.querySelector("[data-translate-note]").onclick = () => {
+        if (!window.RecallTranslate) return;
+        window.RecallTranslate.openTranslateStudio({
+          scope: "note",
+          title: `[${tag}] ${note.chapterTitle || "Study Note"}`,
+          content: note.text,
+          chapterId: note.chapterId || "",
+          note
+        });
+      };
       card.querySelector("[data-pin]").onclick = async () => {
         note.pinned = !note.pinned;
         saveCache();
@@ -1718,6 +1752,7 @@
     el("translate-style-select").onchange = async (e) => {
       prefs.translateStyle = e.target.value;
       savePrefs();
+      if (window.RecallTranslate?.syncQuickSelectors) window.RecallTranslate.syncQuickSelectors();
       await hydrateAiCacheForChapter(activeChapterFull());
       renderReader();
     };
@@ -1740,22 +1775,26 @@
     });
     el("theme-toggle").onclick = () => { prefs.theme = THEMES[(THEMES.indexOf(prefs.theme) + 1) % THEMES.length]; savePrefs(); applyTheme(); };
 
-    async function runTranslateForView(ch) {
+    async function runTranslateForView(ch, explicitTargetLang = null) {
       if (!ch) return null;
-      if (prefs.language === "en-IN" && (!ch.detectedLanguage || ch.detectedLanguage.startsWith("English"))) {
-        showToast("Pick a target language (e.g. Hindi or Hinglish) before translating.", "");
-        return null;
-      }
+      const targetLang = explicitTargetLang || effectiveTranslateTarget();
+      const sourceLang = prefs.translateSourceLanguage || "auto";
+      const eff = window.RecallTranslate?.resolveEffectiveStyle
+        ? window.RecallTranslate.resolveEffectiveStyle(sourceLang, targetLang, prefs.translateStyle || "formal")
+        : { style: prefs.translateStyle || "formal" };
       const btn = el("translate-view-btn");
       btn.disabled = true; btn.textContent = "Translating...";
       try {
         const data = await apiPost("/api/ai/translate", {
           chapter_id: ch.id,
-          target_language: prefs.language,
-          style: prefs.translateStyle || "code-mixed",
+          source_language: sourceLang,
+          target_language: targetLang,
+          style: eff.style,
+          numerals_format: prefs.translateNumerals || "international",
+          preserve_markdown: true,
           create_pr: false
         });
-        const key = translationKey(ch);
+        const key = translationKey(ch, targetLang, data.style || eff.style);
         const entry = {
           key,
           kind: "translation",
@@ -1768,9 +1807,11 @@
         };
         aiViewCache.set(key, entry);
         await db.saveAiCache(entry);
-        if (prefs.readerMode === "original") prefs.readerMode = "split";
-        savePrefs();
-        renderReader();
+        if (!explicitTargetLang) {
+          if (prefs.readerMode === "original") prefs.readerMode = "split";
+          savePrefs();
+          renderReader();
+        }
         showToast(`${data.cached ? "Loaded cached" : "Translated to"} ${data.language_label} (${data.style_label}).`, "success");
         return data.proposed_content;
       } catch (err) {
@@ -1882,10 +1923,16 @@
 
     el("tts-btn").onclick = async () => {
       const ch = activeChapterFull(); if (!ch) return;
+      const ttsMeta = window.RecallTranslate?.findLang ? window.RecallTranslate.findLang(prefs.language) : null;
+      if (ttsMeta && ttsMeta.tts_supported === false) {
+        showToast(`${ttsMeta.label} is not yet supported by Bulbul TTS (supports 11 languages). Switch the top-bar study language to read aloud.`, "error");
+        return;
+      }
       const btn = el("tts-btn"); btn.disabled = true; btn.textContent = "Preparing...";
       try {
         let textToRead = ch.content;
-        const cachedTr = getCachedTranslation(ch);
+        const langTrKey = translationKey(ch, prefs.language);
+        const cachedTr = aiViewCache.get(langTrKey) || await db.getAiCache(langTrKey);
         const cachedExp = getCachedExplanation(ch);
         if (prefs.language !== "en-IN") {
           if (cachedTr) {
@@ -1894,7 +1941,7 @@
             textToRead = cachedExp.text;
           } else {
             btn.textContent = "Translating...";
-            const translated = await runTranslateForView(ch);
+            const translated = await runTranslateForView(ch, prefs.language);
             if (!translated) return;
             textToRead = translated;
           }
@@ -1936,19 +1983,27 @@
 
     el("translate-pr-btn").onclick = async () => {
       const ch = activeChapterFull(); if (!ch) return;
+      const targetLang = effectiveTranslateTarget();
+      const sourceLang = prefs.translateSourceLanguage || "auto";
+      const eff = window.RecallTranslate?.resolveEffectiveStyle
+        ? window.RecallTranslate.resolveEffectiveStyle(sourceLang, targetLang, prefs.translateStyle || "formal")
+        : { style: prefs.translateStyle || "formal" };
       const btn = el("translate-pr-btn"); btn.disabled = true; btn.textContent = "Translating...";
       try {
         const pr = await apiPost("/api/ai/translate", {
           chapter_id: ch.id,
-          target_language: prefs.language,
-          style: prefs.translateStyle || "code-mixed",
+          source_language: sourceLang,
+          target_language: targetLang,
+          style: eff.style,
+          numerals_format: prefs.translateNumerals || "international",
+          preserve_markdown: true,
           create_pr: true
         });
         activePrId = pr.id;
         await syncBook(); setView("pr"); await renderPrView();
         showToast("Translation PR queued in reviews/proposals/.", "success");
       } catch (err) { showToast(err.message, "error"); }
-      finally { btn.disabled = false; btn.textContent = "Translate Chapter as PR"; }
+      finally { btn.disabled = false; btn.textContent = "Translate as PR"; }
     };
 
     el("explain-btn").onclick = async () => {
@@ -2156,6 +2211,54 @@
         onApiError: handleApiCodeError,
         showToast,
         escapeHtml
+      });
+    }
+
+    if (window.RecallTranslate) {
+      window.RecallTranslate.init({
+        el,
+        getPrefs: () => prefs,
+        savePrefs,
+        apiGet,
+        apiPost,
+        authHeaders,
+        activeChapterMeta,
+        activeChapterFull,
+        selectChapter: async (chapterId, targetView = "reader") => {
+          prefs.activeChapterId = chapterId;
+          const hit = allChapters().find((c) => c.id === chapterId);
+          if (hit?.collectionId) prefs.activeCollectionId = hit.collectionId;
+          savePrefs();
+          await loadChapter(chapterId);
+          setView(targetView);
+          el("sidebar").classList.remove("open");
+          renderAll();
+        },
+        openProposal: async (prId) => {
+          activePrId = prId;
+          setView("pr");
+          el("sidebar").classList.remove("open");
+          await renderPrView();
+        },
+        onApiError: handleApiCodeError,
+        onTargetChanged: async () => {
+          await hydrateAiCacheForChapter(activeChapterFull());
+          renderReader();
+        },
+        onChapterTranslated: async (entry, targetLang, usedStyle) => {
+          prefs.translateTargetLanguage = targetLang;
+          prefs.translateStyle = usedStyle;
+          savePrefs();
+          aiViewCache.set(entry.key, entry);
+          await db.saveAiCache(entry);
+          if (prefs.readerMode === "original") prefs.readerMode = "split";
+          renderReader();
+        },
+        syncBook,
+        showToast,
+        escapeHtml,
+        renderMarkdown: (txt) => renderMarkdownWithToc(txt).html,
+        downloadFile
       });
     }
 

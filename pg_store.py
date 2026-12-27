@@ -2551,6 +2551,53 @@ class PostgresRecallStore:
                 )
             conn.commit()
 
+    def get_ai_cache(self, user_id: str, cache_key: str) -> Optional[Dict[str, Any]]:
+        if not user_id or not cache_key:
+            return None
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT payload_json FROM ai_cache
+                    WHERE user_id = %s AND cache_key = %s AND expires_at > NOW()
+                    """,
+                    (user_id, cache_key),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        payload = row.get("payload_json")
+        return payload if isinstance(payload, dict) else None
+
+    def set_ai_cache(
+        self,
+        user_id: str,
+        cache_key: str,
+        kind: str,
+        model: str,
+        payload: Dict[str, Any],
+        *,
+        ttl_sec: float = 30 * 24 * 3600,
+    ) -> None:
+        if not user_id or not cache_key:
+            return
+        expires = _now() + timedelta(seconds=max(60, int(ttl_sec)))
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO ai_cache (user_id, cache_key, kind, model, payload_json, expires_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (user_id, cache_key) DO UPDATE SET
+                        kind = EXCLUDED.kind,
+                        model = EXCLUDED.model,
+                        payload_json = EXCLUDED.payload_json,
+                        expires_at = EXCLUDED.expires_at
+                    """,
+                    (user_id, cache_key, (kind or "ai")[:64], (model or "")[:64], Jsonb(payload), expires),
+                )
+            conn.commit()
+
     def clear_ai_cache(self, user_id: str) -> None:
         with self.pool.connection() as conn:
             with conn.cursor() as cur:

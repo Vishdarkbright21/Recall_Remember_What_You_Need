@@ -284,12 +284,14 @@
                   <button class="mode-btn" data-reader-mode="split" type="button">Split</button>
                 </div>
                 <div class="bilingual-controls">
+                  <select id="bilingual-target-select" class="select select-sm bilingual-target-select" aria-label="Target translation language"></select>
                   <select id="translate-style-select" class="select select-sm" aria-label="Translation style">
                     <option value="formal">Formal (Textbook)</option>
                     <option value="colloquial">Spoken (Natural)</option>
-                    <option value="code-mixed" selected>Code-Mixed (Hinglish)</option>
+                    <option value="code-mixed">Code-Mixed (Hinglish)</option>
                   </select>
                   <button class="btn btn-secondary btn-sm" id="translate-view-btn" type="button">Translate</button>
+                  <button class="btn btn-ghost btn-sm" id="translate-studio-btn" type="button" title="Compare, edit, copy, export, or save translation as a separate chapter">Studio</button>
                 </div>
               </div>
               <nav class="chapter-toc" id="chapter-toc" aria-label="On this page" hidden></nav>
@@ -316,6 +318,7 @@
               </div>
               <div class="editor-actions">
                 <button class="btn btn-primary" id="save-edit-btn" type="button">Save Chapter</button>
+                <button class="btn btn-secondary" id="editor-translate-btn" type="button" title="Translate this chapter draft into any Sarvam-supported language">Translate</button>
                 <button class="btn btn-secondary" id="cancel-edit-btn" type="button">Cancel</button>
                 <span class="muted tiny editor-word-stats" id="editor-word-stats"></span>
               </div>
@@ -410,11 +413,18 @@
 
         <div class="panel-card">
           <div class="panel-card-head">
-            <h3>Translate Chapter (PR)</h3>
-            <span class="badge badge-online">Translate</span>
+            <h3>Translate Chapter</h3>
+            <span class="badge badge-online">23 langs</span>
           </div>
-          <p class="muted tiny">Uses <code>sarvam-translate:v1</code> into your selected language as a reviewable diff.</p>
-          <button class="btn btn-secondary btn-block" id="translate-pr-btn" type="button">Translate Chapter as PR</button>
+          <div class="ai-translate-grid">
+            <select id="ai-translate-source-select" class="select select-sm" aria-label="Source translation language"></select>
+            <select id="ai-translate-target-select" class="select select-sm" aria-label="Target translation language"></select>
+          </div>
+          <p class="muted tiny" id="ai-translate-model-hint">Uses <code>sarvam-translate:v1</code> (formal, 23 languages) or <code>mayura:v1</code> (11 languages).</p>
+          <div class="ai-translate-actions">
+            <button class="btn btn-primary btn-sm" id="ai-translate-studio-btn" type="button">Translate Chapter</button>
+            <button class="btn btn-secondary btn-sm" id="translate-pr-btn" type="button">Translate as PR</button>
+          </div>
         </div>
 
         <div class="panel-card">
@@ -545,6 +555,7 @@
           <div class="voice-row">
             <button class="btn btn-secondary btn-sm" id="dictate-note-btn" type="button" title="Clean dictation with active chapter vocabulary (Sarvam Dictate)">Dictate (Clean)</button>
             <button class="btn btn-secondary btn-sm" id="record-voice-btn" type="button" title="Requires internet (Sarvam Saaras STT)">Voice (STT)</button>
+            <button class="btn btn-ghost btn-sm" id="translate-note-draft-btn" type="button" title="Translate note draft">Translate</button>
             <button class="btn btn-ghost btn-sm" id="upload-audio-btn" type="button" title="Transcribe audio file">Audio</button>
             <input id="audio-input" type="file" accept="audio/*" hidden />
           </div>
@@ -832,6 +843,7 @@
   <script src="/extensions.js"></script>
   <script src="/learning.js"></script>
   <script src="/library.js"></script>
+  <script src="/translate.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

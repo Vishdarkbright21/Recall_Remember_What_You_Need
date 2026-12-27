@@ -490,6 +490,13 @@ window.RecallLibrary = (() => {
         showContextMenu(e.currentTarget, [
           { label: "Open Chapter", onClick: () => ctx.selectChapter(cid, "reader") },
           { label: "Edit Markdown", onClick: () => ctx.selectChapter(cid, "editor") },
+          { label: "Translate Chapter...", onClick: async () => {
+            await ctx.selectChapter(cid, "reader");
+            const full = ctx.activeChapterFull();
+            if (full && window.RecallTranslate) {
+              window.RecallTranslate.openTranslateStudio({ scope: "chapter", chapter: full, useChapterId: true });
+            }
+          }},
           { label: "Attach Files...", onClick: async () => { await ctx.selectChapter(cid, "reader"); openLibraryPickerModal(cid); } },
           { label: "Move to Collection...", onClick: () => openMoveChapterModal(ch) },
           { sep: true },
@@ -1480,11 +1487,32 @@ window.RecallLibrary = (() => {
       const targetCh = ch && targetChapterId === ch.id ? ch : null;
       footerEl.innerHTML = `
         <button class="btn btn-ghost btn-sm" id="ep-keep" type="button">Keep Attached Only</button>
+        <button class="btn btn-secondary btn-sm" id="ep-translate" type="button">Translate...</button>
         <button class="btn btn-secondary btn-sm" id="ep-sep" type="button">Save as Separate Chapter</button>
         ${inEditor ? `<button class="btn btn-secondary btn-sm" id="ep-insert" type="button">Insert at Cursor</button>` : ""}
         ${targetCh ? `<button class="btn btn-primary btn-sm" id="ep-append" type="button">Append to Chapter</button>` : ""}
       `;
       footerEl.querySelector("#ep-keep").onclick = dismiss;
+      const trBtn = footerEl.querySelector("#ep-translate");
+      if (trBtn) {
+        trBtn.onclick = () => {
+          const currentMd = bodyEl.querySelector("#ep-md-out")?.value || "";
+          if (!currentMd.trim()) return;
+          if (window.RecallTranslate) {
+            window.RecallTranslate.openTranslateStudio({
+              scope: "document",
+              title: doc.filename || "Extracted Document",
+              content: currentMd,
+              applyLabel: "Use in Extracted Text",
+              onApply: (translatedMd, meta) => {
+                const out = bodyEl.querySelector("#ep-md-out");
+                if (out) out.value = translatedMd;
+                ctx.showToast(`Applied ${meta.targetLabel} translation. Choose where to save it.`, "success");
+              }
+            });
+          }
+        };
+      }
       const errBox = bodyEl.querySelector("#ep-err");
 
       const appendBtn = footerEl.querySelector("#ep-append");

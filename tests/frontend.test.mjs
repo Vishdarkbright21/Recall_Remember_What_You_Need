@@ -152,3 +152,42 @@ test("offline search includes unified collections", async () => {
   assert.equal(res.collections.length, 1);
   assert.equal(res.collections[0].title, "Research Methodology");
 });
+
+test("markdown preserves inline and display LaTeX math while leaving currency alone", () => {
+  const sample = [
+    "Price is $5 and tax is $10 today.",
+    "Inline math: $x_1 + x_2 = \\mu$ and \\(a_1 * b_2\\).",
+    "$$",
+    "\\sigma^2 = \\frac{\\sum (x_i - \\mu)^2}{N}",
+    "$$",
+  ].join("\n");
+  const { html } = md.renderMarkdownWithToc(sample);
+  // Currency must NOT become math spans.
+  assert.match(html, /Price is \$5 and tax is \$10 today\./);
+  // Inline math must NOT be mangled into <em> tags.
+  assert.match(html, /<span class="math-inline">\$x_1 \+ x_2 = \\mu\$<\/span>/);
+  assert.match(html, /<span class="math-inline">\\\(a_1 \* b_2\\\)<\/span>/);
+  assert.doesNotMatch(html, /<em>/);
+  // Display math block preserved verbatim.
+  assert.match(html, /<div class="math-block"><code>\$\$[\s\S]*\\sigma\^2/);
+});
+
+test("translate helper exposes all 23 languages and enforces model routing", () => {
+  const tr = require("../static/translate.js");
+  const nonAlias = tr.getLanguages().filter((l) => !l.is_alias);
+  assert.equal(nonAlias.length, 23);
+  assert.equal(tr.findLang("ur-IN").rtl, true);
+  assert.equal(tr.findLang("od-IN").bcp47, "od-IN");
+
+  // Urdu locks to sarvam-translate:v1 formal.
+  const ur = tr.resolveEffectiveStyle("en-IN", "ur-IN", "code-mixed");
+  assert.equal(ur.model, "sarvam-translate:v1");
+  assert.equal(ur.style, "formal");
+  assert.equal(ur.lockedFormal, true);
+
+  // Hinglish routes to mayura:v1 code-mixed.
+  const hi = tr.resolveEffectiveStyle("en-IN", "hinglish", "formal");
+  assert.equal(hi.model, "mayura:v1");
+  assert.equal(hi.style, "code-mixed");
+  assert.equal(hi.lockedFormal, false);
+});

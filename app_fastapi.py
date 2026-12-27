@@ -59,9 +59,11 @@ from sarvam_service import (
     TRANSLATE_STYLES,
     TTS_MODEL,
     TTS_VOICES,
+    assemble_translated_document,
     chunk_text,
     explain_chapter,
     generate_quiz,
+    get_translation_capabilities,
     grade_spoken_answer,
     identify_text_language,
     list_token_factory_models,
@@ -72,6 +74,7 @@ from sarvam_service import (
     transliterate_text,
     verify_api_key,
 )
+from translation_utils import TranslationRateLimitError, TranslationTimeoutError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 AI_RATE_LIMIT_PER_MIN = max(1, int(os.environ.get("RECALL_AI_RATE_LIMIT_PER_MIN", "30")))
@@ -159,6 +162,27 @@ def _run_with_user_key(user_key: str, fn: Callable[[], Any]) -> Any:
         return fn()
 
 
+def _run_with_user_key_and_cache(
+    store: Any,
+    user_id: str,
+    user_key: str,
+    fn: Callable[[], Any],
+) -> Any:
+    """Run Sarvam call with BYOK key and strict per-user cache when store supports it."""
+    if hasattr(store, "get_ai_cache") and hasattr(store, "set_ai_cache"):
+        getter = lambda key: store.get_ai_cache(user_id, key)
+        setter = lambda key, endpoint, model, payload, ttl_sec=30 * 24 * 3600: store.set_ai_cache(
+            user_id, key, endpoint, model, payload, ttl_sec=ttl_sec
+        )
+        with (
+            ai_cache.disable_global_cache(),
+            ai_cache.use_custom_cache(getter, setter),
+            sarvam_service.use_api_key(user_key, strict=True),
+        ):
+            return fn()
+    return _run_with_user_key(user_key, fn)
+
+
 def _map_exception(exc: Exception) -> JSONResponse:
     if isinstance(exc, MissingApiKeyError):
         return _error_response(400, str(exc), code="missing_api_key")
@@ -172,12 +196,29 @@ def _map_exception(exc: Exception) -> JSONResponse:
         return _error_response(404, str(exc), code="not_found")
     if isinstance(exc, PydanticValidationError):
         return _error_response(502, "The AI returned an incomplete response. Please try again.", code="ai_parse_error")
+    if isinstance(exc, TranslationRateLimitError):
+        headers = {"Retry-After": str(int(exc.retry_after))} if exc.retry_after else None
+        return JSONResponse(
+            status_code=429,
+            content={"error": str(exc), "code": "rate_limited", "retryable": True},
+            headers=headers,
+        )
+    if isinstance(exc, TranslationTimeoutError):
+        return JSONResponse(
+            status_code=504,
+            content={"error": str(exc), "code": "upstream_timeout", "retryable": True},
+        )
     if isinstance(exc, (StoreError, ValueError)):
         return _error_response(400, str(exc), code="bad_request")
     msg = str(exc)
     low = msg.lower()
     if "401" in low or "unauthorized" in low or "invalid api" in low or "subscription" in low:
         return _error_response(401, "Your Sarvam API key was rejected. Check or update it in Settings.", code="invalid_api_key")
+    if "429" in low or "rate limit" in low or "too many requests" in low:
+        return JSONResponse(
+            status_code=429,
+            content={"error": "Sarvam AI rate limit reached. Please wait a moment and retry.", "code": "rate_limited", "retryable": True},
+        )
     return _error_response(502, msg or "Upstream Sarvam request failed.", code="upstream_error")
 
 
@@ -345,6 +386,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             "local_mcp_tools": len(MCP_TOOLS),
             "products": PRODUCTS,
             "languages": [{"code": k, "label": v["label"]} for k, v in SUPPORTED_LANGUAGES.items()],
+            "translate_capabilities": get_translation_capabilities(),
             "voices": TTS_VOICES,
             "translate_styles": [{"id": k, "label": v["label"]} for k, v in TRANSLATE_STYLES.items()],
             "token_factory_models": TOKEN_FACTORY_MODELS,
@@ -1553,28 +1595,84 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         except Exception as exc:
             return _map_exception(exc)
 
+    @app.get("/api/ai/translate/languages")
+    async def api_ai_translate_languages(_user: Dict[str, Any] = Depends(require_user)):
+        return get_translation_capabilities()
+
     @app.post("/api/ai/translate")
     async def api_ai_translate(request: Request, user: Dict[str, Any] = Depends(require_user)):
         body = await _json_body(request)
         try:
-            key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
-            cid, title, content = await run_in_threadpool(lambda: _chapter_or_body(user["user_id"], body))
-            res = await run_in_threadpool(
-                lambda: _run_with_user_key(
-                    key,
+            uid = user["user_id"]
+            st = get_store()
+            cid, title, content = await run_in_threadpool(lambda: _chapter_or_body(uid, body))
+            target_language = str(body.get("target_language") or "hi-IN")
+            source_language = str(body.get("source_language") or "auto")
+            style = str(body.get("style") or "formal")
+            model_opt = str(body.get("model") or "").strip() or None
+            numerals_format = str(body.get("numerals_format") or "").strip() or None
+            output_script = str(body.get("output_script") or "").strip() or None
+            preserve_markdown = bool(body.get("preserve_markdown", True))
+            force_refresh = bool(body.get("force_refresh", False))
+            plan_only = bool(body.get("plan_only", False))
+            assemble_only = bool(body.get("assemble_only", False))
+            raw_chunk_index = body.get("chunk_index")
+            chunk_index = int(raw_chunk_index) if raw_chunk_index is not None else None
+
+            if plan_only:
+                return await run_in_threadpool(
                     lambda: translate_chapter(
                         title, content,
-                        target_language=str(body.get("target_language") or "hi-IN"),
-                        source_language=str(body.get("source_language") or "auto"),
-                        style=str(body.get("style") or "formal"),
-                        force_refresh=bool(body.get("force_refresh", False)),
-                    ),
+                        target_language=target_language,
+                        source_language=source_language,
+                        style=style,
+                        model=model_opt,
+                        numerals_format=numerals_format,
+                        output_script=output_script,
+                        preserve_markdown=preserve_markdown,
+                        plan_only=True,
+                    )
                 )
-            )
-            if body.get("create_pr") and cid:
+
+            if assemble_only:
+                seg_dict = body.get("translated_segments")
+                if not isinstance(seg_dict, dict):
+                    raise ValueError("translated_segments object is required for assemble_only.")
+                res = await run_in_threadpool(
+                    lambda: assemble_translated_document(
+                        title, content, seg_dict,
+                        target_language=target_language,
+                        source_language_code=str(body.get("source_language_code") or source_language or "en-IN"),
+                        style=style,
+                        model=model_opt,
+                        numerals_format=numerals_format,
+                        output_script=output_script,
+                        preserve_markdown=preserve_markdown,
+                    )
+                )
+            else:
+                key = await run_in_threadpool(lambda: _require_user_sarvam_key(uid))
+                res = await run_in_threadpool(
+                    lambda: _run_with_user_key_and_cache(
+                        st, uid, key,
+                        lambda: translate_chapter(
+                            title, content,
+                            target_language=target_language,
+                            source_language=source_language,
+                            style=style,
+                            model=model_opt,
+                            numerals_format=numerals_format,
+                            output_script=output_script,
+                            preserve_markdown=preserve_markdown,
+                            chunk_index=chunk_index,
+                            force_refresh=force_refresh,
+                        ),
+                    )
+                )
+            if body.get("create_pr") and cid and chunk_index is None:
                 return await run_in_threadpool(
-                    lambda: get_store().propose_chapter_edit(
-                        user["user_id"], cid, res["proposed_content"],
+                    lambda: st.propose_chapter_edit(
+                        uid, cid, res["proposed_content"],
                         res["summary"], res.get("rationale", ""),
                         kind="translation", source="sarvam-translate", base_sha256=res.get("base_sha256"),
                     )
