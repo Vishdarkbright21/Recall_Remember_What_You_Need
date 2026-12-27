@@ -41,9 +41,17 @@
 
     let s = String(text ?? "");
 
-    s = s.replace(/\\([\\`*_{}[\]()#+\-.!|>~])/g, (_, ch) => stash(escapeHtml(ch)));
-
     s = s.replace(/`([^`]+)`/g, (_, code) => stash(`<code>${escapeHtml(code)}</code>`));
+
+    // Protect inline LaTeX math ($...$, $$...$$, and \(...\)) before backslash escapes
+    // and italic/bold/underscore parsing, while keeping currency like "$5 and $10" untouched.
+    s = s.replace(/\\\((.+?)\\\)/g, (match) => stash(`<span class="math-inline">${escapeHtml(match)}</span>`));
+    s = s.replace(/\$\$([^$\n]+?)\$\$/g, (match) => stash(`<span class="math-inline math-display-inline">${escapeHtml(match)}</span>`));
+    s = s.replace(/(^|[^\\$])\$(?!\s)((?:\\.|[^$\\\n])+?)(?<!\s)\$(?![\d$])/g, (_, lead, expr) => {
+      return `${lead}${stash(`<span class="math-inline">$${escapeHtml(expr)}$</span>`)}`;
+    });
+
+    s = s.replace(/\\([\\`*_{}[\]()#+\-.!|>~])/g, (_, ch) => stash(escapeHtml(ch)));
 
     s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, (match, alt, rawUrl, title) => {
       const safe = sanitizeUrl(rawUrl);
@@ -96,7 +104,18 @@
     let inCode = false;
     let codeLang = "";
     let codeBuf = [];
+    let inMath = false;
+    let mathDelim = "";
+    let mathBuf = [];
     let quoteBuf = [];
+
+    function flushMath() {
+      if (!mathBuf.length) return;
+      out.push(`<div class="math-block"><code>${escapeHtml(mathBuf.join("\n"))}</code></div>`);
+      mathBuf = [];
+      mathDelim = "";
+      inMath = false;
+    }
 
     function closeListsTo(targetDepth) {
       while (listStack.length > targetDepth) {
@@ -148,6 +167,38 @@
       }
 
       const trimmed = rawLine.trim();
+      if (inMath) {
+        mathBuf.push(rawLine);
+        if (trimmed.endsWith(mathDelim)) {
+          flushMath();
+        }
+        continue;
+      }
+      if (trimmed.startsWith("$$")) {
+        flushQuote();
+        closeListsTo(0);
+        if (trimmed.endsWith("$$") && trimmed.length > 4) {
+          out.push(`<div class="math-block"><code>${escapeHtml(trimmed)}</code></div>`);
+        } else {
+          inMath = true;
+          mathDelim = "$$";
+          mathBuf = [rawLine];
+        }
+        continue;
+      }
+      if (trimmed.startsWith("\\[")) {
+        flushQuote();
+        closeListsTo(0);
+        if (trimmed.endsWith("\\]") && trimmed.length > 4) {
+          out.push(`<div class="math-block"><code>${escapeHtml(trimmed)}</code></div>`);
+        } else {
+          inMath = true;
+          mathDelim = "\\]";
+          mathBuf = [rawLine];
+        }
+        continue;
+      }
+
       if (trimmed.startsWith(">")) {
         closeListsTo(0);
         quoteBuf.push(trimmed.replace(/^>\s?/, ""));
@@ -232,6 +283,9 @@
 
     if (inCode) {
       out.push(`<div class="code-block"><pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre></div>`);
+    }
+    if (inMath) {
+      flushMath();
     }
     flushQuote();
     closeListsTo(0);

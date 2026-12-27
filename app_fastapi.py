@@ -9,14 +9,25 @@ from urllib.parse import unquote
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import ValidationError as PydanticValidationError
 from starlette.concurrency import run_in_threadpool
 
 import ai_cache
+import learning_ai
+import learning_engine
+import library_utils
 import sarvam_service
 from auth import SESSION_COOKIE_NAME, SlidingWindowRateLimiter
 from crypto_vault import VaultConfigError, is_master_key_configured
 from diff_utils import compute_line_diff
-from document_ai_service import parse_pdf_with_doc_ai
+from document_ai_service import (
+    DEFAULT_VISION_MODEL,
+    MAX_EXTRACT_BYTES,
+    detect_doc_ai_mime,
+    extract_with_doc_ai,
+    extract_with_vision_v2,
+    parse_pdf_with_doc_ai,
+)
 from env_config import load_env
 from mcp_server import TOOLS as MCP_TOOLS
 from pdf_service import MAX_PDF_BYTES, extract_chapters_from_pdf
@@ -48,9 +59,11 @@ from sarvam_service import (
     TRANSLATE_STYLES,
     TTS_MODEL,
     TTS_VOICES,
+    assemble_translated_document,
     chunk_text,
     explain_chapter,
     generate_quiz,
+    get_translation_capabilities,
     grade_spoken_answer,
     identify_text_language,
     list_token_factory_models,
@@ -61,6 +74,7 @@ from sarvam_service import (
     transliterate_text,
     verify_api_key,
 )
+from translation_utils import TranslationRateLimitError, TranslationTimeoutError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 AI_RATE_LIMIT_PER_MIN = max(1, int(os.environ.get("RECALL_AI_RATE_LIMIT_PER_MIN", "30")))
@@ -148,6 +162,27 @@ def _run_with_user_key(user_key: str, fn: Callable[[], Any]) -> Any:
         return fn()
 
 
+def _run_with_user_key_and_cache(
+    store: Any,
+    user_id: str,
+    user_key: str,
+    fn: Callable[[], Any],
+) -> Any:
+    """Run Sarvam call with BYOK key and strict per-user cache when store supports it."""
+    if hasattr(store, "get_ai_cache") and hasattr(store, "set_ai_cache"):
+        getter = lambda key: store.get_ai_cache(user_id, key)
+        setter = lambda key, endpoint, model, payload, ttl_sec=30 * 24 * 3600: store.set_ai_cache(
+            user_id, key, endpoint, model, payload, ttl_sec=ttl_sec
+        )
+        with (
+            ai_cache.disable_global_cache(),
+            ai_cache.use_custom_cache(getter, setter),
+            sarvam_service.use_api_key(user_key, strict=True),
+        ):
+            return fn()
+    return _run_with_user_key(user_key, fn)
+
+
 def _map_exception(exc: Exception) -> JSONResponse:
     if isinstance(exc, MissingApiKeyError):
         return _error_response(400, str(exc), code="missing_api_key")
@@ -159,12 +194,31 @@ def _map_exception(exc: Exception) -> JSONResponse:
         return _error_response(409, str(exc), code="conflict")
     if isinstance(exc, NotFoundError):
         return _error_response(404, str(exc), code="not_found")
+    if isinstance(exc, PydanticValidationError):
+        return _error_response(502, "The AI returned an incomplete response. Please try again.", code="ai_parse_error")
+    if isinstance(exc, TranslationRateLimitError):
+        headers = {"Retry-After": str(int(exc.retry_after))} if exc.retry_after else None
+        return JSONResponse(
+            status_code=429,
+            content={"error": str(exc), "code": "rate_limited", "retryable": True},
+            headers=headers,
+        )
+    if isinstance(exc, TranslationTimeoutError):
+        return JSONResponse(
+            status_code=504,
+            content={"error": str(exc), "code": "upstream_timeout", "retryable": True},
+        )
     if isinstance(exc, (StoreError, ValueError)):
         return _error_response(400, str(exc), code="bad_request")
     msg = str(exc)
     low = msg.lower()
     if "401" in low or "unauthorized" in low or "invalid api" in low or "subscription" in low:
         return _error_response(401, "Your Sarvam API key was rejected. Check or update it in Settings.", code="invalid_api_key")
+    if "429" in low or "rate limit" in low or "too many requests" in low:
+        return JSONResponse(
+            status_code=429,
+            content={"error": "Sarvam AI rate limit reached. Please wait a moment and retry.", "code": "rate_limited", "retryable": True},
+        )
     return _error_response(502, msg or "Upstream Sarvam request failed.", code="upstream_error")
 
 
@@ -253,11 +307,32 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 raise HTTPException(status_code=403, detail={"error": "Invalid or missing CSRF token.", "code": "csrf_invalid"})
         return ctx
 
+    def _shared_sarvam_key() -> str:
+        flag = (os.environ.get("RECALL_ALLOW_SHARED_KEY") or "1").strip().lower()
+        if flag in ("0", "false", "no", "off"):
+            return ""
+        return (os.environ.get("SARVAM_API_KEY") or "").strip()
+
+    def _effective_api_key_meta(user_id: Optional[str]) -> Dict[str, Any]:
+        if user_id:
+            personal = get_store().get_user_api_key_meta(user_id)
+            if personal.get("configured"):
+                return {**personal, "source": "personal"}
+        if _shared_sarvam_key():
+            return {
+                "configured": True,
+                "source": "shared",
+                "key_last4": "",
+                "masked": "Shared server key",
+                "updatedAt": None,
+            }
+        return {"configured": False, "source": "none", "key_last4": "", "masked": "", "updatedAt": None}
+
     def _require_user_sarvam_key(user_id: str) -> str:
         st = get_store()
-        key = st.get_decrypted_user_api_key(user_id)
+        key = st.get_decrypted_user_api_key(user_id) or _shared_sarvam_key()
         if not key:
-            raise MissingApiKeyError("No Sarvam API key saved for your account. Add your key in Settings.")
+            raise MissingApiKeyError("No Sarvam API key configured. Set SARVAM_API_KEY in .env or add your key in Settings.")
         if not rate_limiter.allow(f"ai:{user_id}", AI_RATE_LIMIT_PER_MIN, 60.0):
             raise HTTPException(status_code=429, detail={"error": "AI rate limit reached. Try again in a minute."})
         return key
@@ -287,7 +362,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
     async def health(request: Request):
         st = get_store()
         ctx = _resolve_session_or_token(request)
-        key_meta = st.get_user_api_key_meta(ctx["user_id"]) if ctx else {"configured": False}
+        key_meta = _effective_api_key_meta(ctx["user_id"] if ctx else None)
         db_ok = await run_in_threadpool(st.ping)
         return {
             "ok": db_ok,
@@ -298,6 +373,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             "db_ok": db_ok,
             "vault_configured": is_master_key_configured(),
             "api_key_configured": bool(key_meta.get("configured")),
+            "api_key_source": key_meta.get("source", "none"),
             "model": MODEL_NAME,
             "conversations_model": CONVERSATIONS_MODEL,
             "prism_model": PRISM_MODEL,
@@ -310,6 +386,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             "local_mcp_tools": len(MCP_TOOLS),
             "products": PRODUCTS,
             "languages": [{"code": k, "label": v["label"]} for k, v in SUPPORTED_LANGUAGES.items()],
+            "translate_capabilities": get_translation_capabilities(),
             "voices": TTS_VOICES,
             "translate_styles": [{"id": k, "label": v["label"]} for k, v in TRANSLATE_STYLES.items()],
             "token_factory_models": TOKEN_FACTORY_MODELS,
@@ -325,9 +402,9 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 "authenticated": False,
                 "user": None,
                 "csrf_token": None,
-                "api_key": {"configured": False, "masked": "", "key_last4": ""},
+                "api_key": _effective_api_key_meta(None),
             }
-        key_meta = get_store().get_user_api_key_meta(ctx["user_id"])
+        key_meta = _effective_api_key_meta(ctx["user_id"])
         return {
             "auth_required": True,
             "multi_user": True,
@@ -362,7 +439,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 "authenticated": True,
                 "user": user,
                 "csrf_token": csrf_tok,
-                "api_key": {"configured": False, "masked": "", "key_last4": ""},
+                "api_key": _effective_api_key_meta(user["id"]),
             },
         )
         _session_cookie_set(resp, request, raw_tok)
@@ -381,7 +458,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         if not user:
             return _error_response(401, "Invalid email or password.")
         raw_tok, csrf_tok, _ = await run_in_threadpool(lambda: st.create_session(user["id"]))
-        key_meta = await run_in_threadpool(lambda: st.get_user_api_key_meta(user["id"]))
+        key_meta = await run_in_threadpool(lambda: _effective_api_key_meta(user["id"]))
         resp = JSONResponse(
             status_code=200,
             content={
@@ -419,7 +496,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
 
     @app.get("/api/settings/api-key")
     async def get_api_key_settings(user: Dict[str, Any] = Depends(require_user)):
-        return await run_in_threadpool(lambda: get_store().get_user_api_key_meta(user["user_id"]))
+        return await run_in_threadpool(lambda: _effective_api_key_meta(user["user_id"]))
 
     @app.post("/api/settings/api-key")
     async def save_api_key_settings(request: Request, user: Dict[str, Any] = Depends(require_user)):
@@ -448,7 +525,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
     @app.delete("/api/settings/api-key")
     async def delete_api_key_settings(user: Dict[str, Any] = Depends(require_user)):
         await run_in_threadpool(lambda: get_store().delete_user_api_key(user["user_id"]))
-        return {"configured": False, "key_last4": "", "masked": "", "updatedAt": None}
+        return await run_in_threadpool(lambda: _effective_api_key_meta(user["user_id"]))
 
     @app.get("/api/settings/tokens")
     async def list_tokens(user: Dict[str, Any] = Depends(require_user)):
@@ -475,6 +552,63 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
     async def api_book(user: Dict[str, Any] = Depends(require_user)):
         return await run_in_threadpool(lambda: get_store().get_book(user["user_id"]))
 
+    @app.get("/api/collections")
+    async def api_list_collections(user: Dict[str, Any] = Depends(require_user)):
+        try:
+            return {"collections": await run_in_threadpool(lambda: get_store().list_collections(user["user_id"]))}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/collections")
+    async def api_create_collection(request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            created = await run_in_threadpool(
+                lambda: get_store().create_collection(
+                    user["user_id"],
+                    str(body.get("title") or ""),
+                    description=str(body.get("description") or ""),
+                    color=str(body.get("color") or "#0f766e"),
+                    visibility=str(body.get("visibility") or "private"),
+                )
+            )
+            return JSONResponse(status_code=201, content=created)
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/collections/update")
+    async def api_update_collection(request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            updated = await run_in_threadpool(
+                lambda: get_store().update_collection(
+                    user["user_id"],
+                    str(body.get("id") or ""),
+                    title=body.get("title"),
+                    description=body.get("description"),
+                    color=body.get("color"),
+                    visibility=body.get("visibility"),
+                )
+            )
+            return updated
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/collections/delete")
+    async def api_delete_collection(request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            return await run_in_threadpool(
+                lambda: get_store().delete_collection(
+                    user["user_id"],
+                    str(body.get("id") or ""),
+                    chapter_action=str(body.get("chapter_action") or "move"),
+                    target_collection_id=body.get("target_collection_id"),
+                )
+            )
+        except Exception as exc:
+            return _map_exception(exc)
+
     @app.get("/api/chapters/read")
     async def api_read_chapter(id: str = "", user: Dict[str, Any] = Depends(require_user)):
         try:
@@ -488,13 +622,22 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
 
         def op():
             try:
+                kwargs: Dict[str, Any] = {
+                    "section_id": str(body.get("section_id") or "general"),
+                    "section_title": str(body.get("section_title") or "General"),
+                    "source_pages": str(body.get("source_pages") or "Markdown"),
+                }
+                if body.get("collection_id"):
+                    kwargs["collection_id"] = str(body.get("collection_id"))
+                if body.get("new_collection_title"):
+                    kwargs["new_collection_title"] = str(body.get("new_collection_title"))
+                if body.get("source_type"):
+                    kwargs["source_type"] = str(body.get("source_type"))
                 created = get_store().create_chapter(
                     user["user_id"],
                     str(body.get("title") or "Untitled Chapter"),
                     str(body.get("content") or ""),
-                    section_id=str(body.get("section_id") or "general"),
-                    section_title=str(body.get("section_title") or "General"),
-                    source_pages=str(body.get("source_pages") or "Markdown"),
+                    **kwargs,
                 )
                 return 201, created
             except Exception as exc:
@@ -507,15 +650,54 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
     async def api_update_chapter(request: Request, user: Dict[str, Any] = Depends(require_user)):
         body = await _json_body(request)
         try:
+            kwargs: Dict[str, Any] = {
+                "title": body.get("title"),
+                "content": body.get("content"),
+                "base_sha256": body.get("base_sha256"),
+            }
+            if body.get("collection_id") is not None:
+                kwargs["collection_id"] = body.get("collection_id")
+            if body.get("source_type") is not None:
+                kwargs["source_type"] = body.get("source_type")
             return await run_in_threadpool(
-                lambda: get_store().update_chapter(
+                lambda: get_store().update_chapter(user["user_id"], str(body.get("id") or ""), **kwargs)
+            )
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/chapters/move")
+    async def api_move_chapter(request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            return await run_in_threadpool(
+                lambda: get_store().move_chapter(
                     user["user_id"],
-                    str(body.get("id") or ""),
-                    title=body.get("title"),
-                    content=body.get("content"),
-                    base_sha256=body.get("base_sha256"),
+                    str(body.get("chapter_id") or body.get("id") or ""),
+                    str(body.get("collection_id") or ""),
                 )
             )
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/chapters/status")
+    async def api_set_chapter_status(request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            return await run_in_threadpool(
+                lambda: get_store().set_chapter_status(
+                    user["user_id"],
+                    str(body.get("chapter_id") or body.get("id") or ""),
+                    str(body.get("status") or "active"),
+                )
+            )
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/chapters/empty-trash")
+    async def api_empty_trash(user: Dict[str, Any] = Depends(require_user)):
+        try:
+            deleted = await run_in_threadpool(lambda: get_store().empty_trash(user["user_id"]))
+            return {"ok": True, "deletedCount": deleted}
         except Exception as exc:
             return _map_exception(exc)
 
@@ -523,7 +705,268 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
     async def api_delete_chapter(request: Request, user: Dict[str, Any] = Depends(require_user)):
         body = await _json_body(request)
         try:
-            await run_in_threadpool(lambda: get_store().delete_chapter(user["user_id"], str(body.get("id") or "")))
+            cid = str(body.get("id") or "")
+            permanent = body.get("permanent", True)
+            if permanent is False and hasattr(get_store(), "set_chapter_status"):
+                ch = await run_in_threadpool(lambda: get_store().set_chapter_status(user["user_id"], cid, "trashed"))
+                return {"ok": True, "trashed": True, "chapter": ch}
+            await run_in_threadpool(lambda: get_store().delete_chapter(user["user_id"], cid))
+            return {"ok": True, "deleted": True}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    # ---- Library Documents & Reusable Chapter Attachments ----
+
+    @app.get("/api/documents")
+    async def api_list_documents(
+        q: str = "",
+        collection_id: str = "",
+        chapter_id: str = "",
+        user: Dict[str, Any] = Depends(require_user),
+    ):
+        try:
+            docs = await run_in_threadpool(
+                lambda: get_store().list_documents(
+                    user["user_id"],
+                    query=q,
+                    collection_id=collection_id or None,
+                    chapter_id=chapter_id or None,
+                )
+            )
+            return {"documents": docs}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/documents/upload")
+    async def api_upload_document(request: Request, user: Dict[str, Any] = Depends(require_user)):
+        ctype = (request.headers.get("content-type") or "").lower()
+        try:
+            if "application/json" in ctype:
+                body = await _json_body(request)
+                filename = _sanitize_label(str(body.get("filename") or "document.pdf"), "document.pdf", max_len=180)
+                chapter_id = str(body.get("chapter_id") or "").strip() or None
+                source_kind = str(body.get("source_kind") or "upload").strip()
+                declared_mime = str(body.get("mime_type") or "").strip()
+                file_bytes = _decode_b64_payload(str(body.get("data_base64") or ""), library_utils.MAX_UPLOAD_BYTES, "File")
+            else:
+                filename = _sanitize_label(unquote(request.headers.get("x-filename") or "document.pdf"), "document.pdf", max_len=180)
+                chapter_id = unquote(request.headers.get("x-chapter-id") or "").strip() or None
+                source_kind = unquote(request.headers.get("x-source-kind") or "upload").strip()
+                declared_mime = ctype.split(";")[0].strip()
+                file_bytes = await request.body()
+                if not file_bytes or len(file_bytes) > library_utils.MAX_UPLOAD_BYTES:
+                    raise ValueError(f"Invalid or oversized file (max {library_utils.MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
+
+            res = await run_in_threadpool(
+                lambda: get_store().store_document(
+                    user["user_id"],
+                    file_bytes,
+                    filename,
+                    mime_type=declared_mime,
+                    source_kind=source_kind,
+                    chapter_id=chapter_id,
+                )
+            )
+            return JSONResponse(status_code=201 if not res.get("deduplicated") else 200, content=res)
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/documents/link")
+    async def api_import_document_link(request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            url = library_utils.validate_http_url(str(body.get("url") or ""))
+            title = str(body.get("title") or "").strip()
+            chapter_id = str(body.get("chapter_id") or "").strip() or None
+            should_fetch = bool(body.get("fetch", False))
+            fetched = None
+            if should_fetch:
+                fetched = await run_in_threadpool(lambda: library_utils.try_fetch_public_link(url))
+            if fetched is not None:
+                data, mime, name_hint = fetched
+                final_name = library_utils.sanitize_filename(title or name_hint, name_hint)
+                res = await run_in_threadpool(
+                    lambda: get_store().store_document(
+                        user["user_id"],
+                        data,
+                        final_name,
+                        mime_type=mime,
+                        source_kind="import",
+                        source_url=url,
+                        chapter_id=chapter_id,
+                    )
+                )
+                return JSONResponse(status_code=201 if not res.get("deduplicated") else 200, content={**res, "fetched": True})
+            res = await run_in_threadpool(
+                lambda: get_store().store_link_document(
+                    user["user_id"],
+                    url,
+                    title=title,
+                    chapter_id=chapter_id,
+                )
+            )
+            return JSONResponse(status_code=201 if not res.get("deduplicated") else 200, content={**res, "fetched": False})
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.get("/api/documents/{doc_id}")
+    async def api_get_document(doc_id: str, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            return await run_in_threadpool(lambda: get_store().get_document(user["user_id"], doc_id))
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.get("/api/documents/{doc_id}/content")
+    async def api_get_document_content(doc_id: str, download: int = 0, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            item = await run_in_threadpool(lambda: get_store().get_document_content(user["user_id"], doc_id))
+            if item.get("sourceKind") == "link" and item.get("data") is None:
+                return _error_response(400, "This item is an external link reference without stored file bytes.", code="link_only")
+            data = item.get("data")
+            if data is None:
+                return _error_response(404, "Stored file content is unavailable.", code="not_found")
+            mime = item.get("mimeType") or "application/octet-stream"
+            safe_name = library_utils.sanitize_filename(item.get("filename") or "download", "download")
+            is_inline = (not download) and mime in library_utils.ALLOWED_PREVIEW_MIMES
+            disp = "inline" if is_inline else "attachment"
+            headers: Dict[str, str] = {
+                "Content-Disposition": f'{disp}; filename="{safe_name}"',
+                "X-Content-Type-Options": "nosniff",
+            }
+            if is_inline:
+                headers["X-Frame-Options"] = "SAMEORIGIN"
+                headers["Content-Security-Policy"] = CSP_HEADER.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+            return Response(content=data, media_type=mime if is_inline else "application/octet-stream", headers=headers)
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.delete("/api/documents/{doc_id}")
+    async def api_delete_document(doc_id: str, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            await run_in_threadpool(lambda: get_store().delete_document(user["user_id"], doc_id))
+            return {"ok": True}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/documents/{doc_id}/extract")
+    async def api_extract_document(doc_id: str, request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            uid = user["user_id"]
+            st = get_store()
+            item = await run_in_threadpool(lambda: st.get_document_content(uid, doc_id))
+            data = item.get("data")
+            if data is None:
+                raise ValueError("Cannot extract text from a link-only reference without a stored PDF or image.")
+            filename = item.get("filename") or "document"
+            mime = item.get("mimeType") or "application/octet-stream"
+            lang = str(body.get("language") or "en-IN")
+            pages_per = int(body.get("pages_per_chapter") or 3)
+            use_vision = str(body.get("engine") or "auto") == "vision"
+            vision_model = str(body.get("vision_model") or DEFAULT_VISION_MODEL)
+            extracted_chapters = []
+            engine_used = "pdf-text"
+
+            if mime.startswith("image/") or use_vision:
+                key = await run_in_threadpool(lambda: _require_user_sarvam_key(uid))
+                vision = await run_in_threadpool(
+                    lambda: _run_with_user_key(
+                        key,
+                        lambda: extract_with_vision_v2(
+                            data, filename=filename, language=lang, vision_model=vision_model,
+                        ),
+                    )
+                )
+                engine_used = vision.get("engine", "vision-v2")
+                extracted_chapters = [{
+                    "title": vision["title"],
+                    "content": vision["markdown"],
+                    "source_pages": f"Vision OCR ({int(vision.get('pages_read') or 1)}p)" if mime == "application/pdf" else "Vision OCR (Image)",
+                }]
+            elif mime == "application/pdf":
+                try:
+                    raw_ch = await run_in_threadpool(lambda: extract_chapters_from_pdf(data, filename=filename, pages_per_chapter=pages_per))
+                    extracted_chapters = [{"title": c.title, "content": c.content, "source_pages": c.source_pages} for c in raw_ch]
+                except ValueError as pdf_err:
+                    if "no selectable text found" not in str(pdf_err).lower():
+                        raise
+                    key = await run_in_threadpool(lambda: _require_user_sarvam_key(uid))
+                    vision = await run_in_threadpool(
+                        lambda: _run_with_user_key(
+                            key,
+                            lambda: extract_with_vision_v2(
+                                data, filename=filename, language=lang, vision_model=vision_model,
+                            ),
+                        )
+                    )
+                    engine_used = vision.get("engine", "vision-v2")
+                    extracted_chapters = [{
+                        "title": vision["title"],
+                        "content": vision["markdown"],
+                        "source_pages": f"Vision OCR ({int(vision.get('pages_read') or 1)}p)",
+                    }]
+            elif mime in ("text/plain", "text/markdown"):
+                text = data.decode("utf-8", errors="replace")
+                engine_used = "plain-text"
+                extracted_chapters = [{
+                    "title": Path(filename).stem or "Extracted Text",
+                    "content": text,
+                    "source_pages": filename,
+                }]
+            else:
+                raise ValueError(f"Text extraction is not supported for {mime}.")
+
+            combined_md = "\n\n---\n\n".join(c["content"] for c in extracted_chapters).strip()
+            await run_in_threadpool(lambda: st.set_document_extracted_text(uid, doc_id, combined_md))
+            return {
+                "documentId": doc_id,
+                "filename": filename,
+                "engine": engine_used,
+                "markdown": combined_md,
+                "chapter_count": len(extracted_chapters),
+                "chapters": extracted_chapters,
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.get("/api/chapters/{chapter_id}/attachments")
+    async def api_list_chapter_attachments(chapter_id: str, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            atts = await run_in_threadpool(lambda: get_store().list_chapter_attachments(user["user_id"], chapter_id))
+            return {"attachments": atts}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/chapters/{chapter_id}/attachments")
+    async def api_attach_to_chapter(chapter_id: str, request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            doc_ids = []
+            if isinstance(body.get("document_ids"), list):
+                doc_ids.extend(str(x).strip() for x in body["document_ids"] if str(x).strip())
+            if body.get("document_id"):
+                doc_ids.append(str(body["document_id"]).strip())
+            if not doc_ids:
+                raise ValueError("document_id or document_ids is required.")
+            results = []
+            for did in dict.fromkeys(doc_ids):
+                results.append(await run_in_threadpool(lambda did=did: get_store().attach_document_to_chapter(user["user_id"], chapter_id, did)))
+            atts = await run_in_threadpool(lambda: get_store().list_chapter_attachments(user["user_id"], chapter_id))
+            return {
+                "results": results,
+                "attachedCount": sum(1 for r in results if r.get("attached")),
+                "duplicateCount": sum(1 for r in results if r.get("duplicate")),
+                "attachments": atts,
+            }
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.delete("/api/chapters/{chapter_id}/attachments/{attachment_id}")
+    async def api_remove_chapter_attachment(chapter_id: str, attachment_id: str, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            await run_in_threadpool(lambda: get_store().remove_chapter_attachment(user["user_id"], chapter_id, attachment_id))
             return {"ok": True}
         except Exception as exc:
             return _map_exception(exc)
@@ -698,6 +1141,9 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
     @app.post("/api/pdf/parse")
     async def api_pdf_parse(request: Request, user: Dict[str, Any] = Depends(require_user)):
         ctype = (request.headers.get("content-type") or "").lower()
+        collection_id: Optional[str] = None
+        new_collection_title: Optional[str] = None
+        attach_source = True
         try:
             if "application/json" in ctype:
                 body = await _json_body(request)
@@ -705,37 +1151,173 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 mode = str(body.get("mode") or "direct")
                 persist = body.get("persist", True)
                 pages_per = int(body.get("pages_per_chapter") or 3)
-                pdf_bytes = _decode_b64_payload(str(body.get("data_base64") or ""), MAX_PDF_BYTES, "PDF")
+                lang = str(body.get("language") or "en-IN")
+                collection_id = str(body.get("collection_id") or "").strip() or None
+                new_collection_title = str(body.get("new_collection_title") or "").strip() or None
+                if "attach_source" in body:
+                    attach_source = bool(body.get("attach_source"))
+                pdf_bytes = _decode_b64_payload(str(body.get("data_base64") or ""), MAX_PDF_BYTES, "PDF/Image")
             else:
                 filename = _sanitize_label(unquote(request.headers.get("x-filename") or "upload.pdf"), "upload.pdf")
                 mode = request.headers.get("x-mode") or "direct"
                 persist = (request.headers.get("x-persist") or "1") != "0"
                 pages_per = int(request.headers.get("x-pages-per-chapter") or 3)
+                lang = unquote(request.headers.get("x-language") or "en-IN")
+                collection_id = unquote(request.headers.get("x-collection-id") or "").strip() or None
+                new_collection_title = unquote(request.headers.get("x-new-collection-title") or "").strip() or None
+                if (request.headers.get("x-attach-source") or "").strip() in ("0", "false", "no"):
+                    attach_source = False
                 pdf_bytes = await request.body()
                 if not pdf_bytes or len(pdf_bytes) > MAX_PDF_BYTES:
-                    raise ValueError("Invalid or oversized PDF file.")
+                    raise ValueError("Invalid or oversized PDF/image file.")
 
-            extracted = await run_in_threadpool(lambda: extract_chapters_from_pdf(pdf_bytes, filename=filename, pages_per_chapter=pages_per))
+            mime_type = detect_doc_ai_mime(pdf_bytes)
+            source_type = "image" if mime_type.startswith("image/") else "pdf"
+            ocr_meta: Optional[Dict[str, Any]] = None
+            if mime_type.startswith("image/"):
+                try:
+                    key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
+                except MissingApiKeyError as key_err:
+                    raise MissingApiKeyError(
+                        "Image OCR requires your Sarvam API key. Add it in Settings to extract text from images."
+                    ) from key_err
+                vision = await run_in_threadpool(
+                    lambda: _run_with_user_key(
+                        key,
+                        lambda: extract_with_vision_v2(
+                            pdf_bytes,
+                            filename=filename,
+                            language=lang,
+                            vision_model=DEFAULT_VISION_MODEL,
+                        ),
+                    )
+                )
+                draft_items = [{
+                    "title": vision["title"],
+                    "content": vision["markdown"],
+                    "source_pages": "Vision OCR (Image)",
+                    "source_type": "image",
+                }]
+                ocr_meta = {
+                    "ocr_fallback": True,
+                    "is_image": True,
+                    "mime_type": mime_type,
+                    "engine": vision.get("engine", "vision-v2"),
+                    "model": vision.get("model", DEFAULT_VISION_MODEL),
+                    "pages_read": int(vision.get("pages_read") or 1),
+                    "page_modes": vision.get("page_modes") or ["scanned-vision"],
+                }
+            else:
+                try:
+                    extracted = await run_in_threadpool(lambda: extract_chapters_from_pdf(pdf_bytes, filename=filename, pages_per_chapter=pages_per))
+                    draft_items = [{"title": c.title, "content": c.content, "source_pages": c.source_pages, "source_type": "pdf"} for c in extracted]
+                except ValueError as pdf_err:
+                    if "no selectable text found" not in str(pdf_err).lower():
+                        raise
+                    try:
+                        key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
+                    except MissingApiKeyError as key_err:
+                        raise MissingApiKeyError(
+                            "This PDF is scanned (no text layer). Add your Sarvam API key in Settings for automatic Vision OCR."
+                        ) from key_err
+                    vision = await run_in_threadpool(
+                        lambda: _run_with_user_key(
+                            key,
+                            lambda: extract_with_vision_v2(
+                                pdf_bytes,
+                                filename=filename,
+                                language=lang,
+                                vision_model=DEFAULT_VISION_MODEL,
+                            ),
+                        )
+                    )
+                    pages_read = int(vision.get("pages_read") or 1)
+                    draft_items = [{
+                        "title": vision["title"],
+                        "content": vision["markdown"],
+                        "source_pages": f"Vision OCR ({pages_read}p)",
+                        "source_type": "pdf",
+                    }]
+                    ocr_meta = {
+                        "ocr_fallback": True,
+                        "is_image": False,
+                        "mime_type": mime_type,
+                        "engine": vision.get("engine", "vision-v2"),
+                        "model": vision.get("model", DEFAULT_VISION_MODEL),
+                        "pages_read": pages_read,
+                        "page_modes": vision.get("page_modes") or [],
+                    }
+
             st = get_store()
             if not persist:
-                return {"chapter_count": len(extracted), "chapters": [{"title": c.title, "content": c.content, "sourcePages": c.source_pages} for c in extracted]}
+                payload = {"chapter_count": len(draft_items), "chapters": [{"title": c["title"], "content": c["content"], "sourcePages": c["source_pages"]} for c in draft_items]}
+                return {**payload, **ocr_meta} if ocr_meta else payload
+
+            stored_doc = None
+            if attach_source and hasattr(st, "store_document"):
+                combined_md = "\n\n---\n\n".join(c["content"] for c in draft_items)
+                doc_res = await run_in_threadpool(
+                    lambda: st.store_document(
+                        user["user_id"],
+                        pdf_bytes,
+                        filename,
+                        mime_type=mime_type,
+                        source_kind="import",
+                        extracted_text=combined_md,
+                    )
+                )
+                stored_doc = doc_res["document"]
+
             if mode == "review":
-                proposals = [
-                    st.propose_new_chapter(user["user_id"], c.title, c.content, section_id="pdf-imports", section_title="PDF Imports", source="pdf")
-                    for c in extracted
-                ]
-                return {"proposal_count": len(proposals), "proposals": proposals}
-            bulk_items = [{"title": c.title, "content": c.content, "source_pages": c.source_pages} for c in extracted]
+                target_col = collection_id
+                if new_collection_title and hasattr(st, "create_collection"):
+                    new_col = await run_in_threadpool(lambda: st.create_collection(user["user_id"], new_collection_title))
+                    target_col = new_col["id"]
+                proposals = []
+                for c in draft_items:
+                    p_kwargs: Dict[str, Any] = {
+                        "section_id": "pdf-imports",
+                        "section_title": "PDF Imports",
+                        "source": "doc-ai-vision" if ocr_meta else "pdf",
+                    }
+                    if target_col:
+                        p_kwargs["collection_id"] = target_col
+                    if stored_doc:
+                        p_kwargs["source_document_id"] = stored_doc["id"]
+                    proposals.append(st.propose_new_chapter(user["user_id"], c["title"], c["content"], **p_kwargs))
+                payload = {"proposal_count": len(proposals), "proposals": proposals}
+                if stored_doc:
+                    payload["document"] = stored_doc
+                return {**payload, **ocr_meta} if ocr_meta else payload
+
             if hasattr(st, "create_chapters_bulk"):
+                b_kwargs: Dict[str, Any] = {"section_id": "pdf-imports", "section_title": "PDF Imports"}
+                if collection_id:
+                    b_kwargs["collection_id"] = collection_id
+                if new_collection_title:
+                    b_kwargs["new_collection_title"] = new_collection_title
+                if source_type:
+                    b_kwargs["source_type"] = source_type
                 saved = await run_in_threadpool(
-                    lambda: st.create_chapters_bulk(user["user_id"], bulk_items, section_id="pdf-imports", section_title="PDF Imports")
+                    lambda: st.create_chapters_bulk(user["user_id"], draft_items, **b_kwargs)
                 )
             else:
                 saved = [
-                    st.create_chapter(user["user_id"], c.title, c.content, section_id="pdf-imports", section_title="PDF Imports", source_pages=c.source_pages)
-                    for c in extracted
+                    st.create_chapter(user["user_id"], c["title"], c["content"], section_id="pdf-imports", section_title="PDF Imports", source_pages=c["source_pages"])
+                    for c in draft_items
                 ]
-            return {"chapter_count": len(saved), "chapters": saved}
+
+            if stored_doc and hasattr(st, "attach_document_to_chapter"):
+                for ch in saved:
+                    await run_in_threadpool(lambda cid=ch["id"]: st.attach_document_to_chapter(user["user_id"], cid, stored_doc["id"]))
+                    ch["attachmentCount"] = 1
+
+            payload = {"chapter_count": len(saved), "chapters": saved}
+            if stored_doc:
+                payload["document"] = stored_doc
+            return {**payload, **ocr_meta} if ocr_meta else payload
+        except HTTPException:
+            raise
         except Exception as exc:
             return _map_exception(exc)
 
@@ -765,25 +1347,199 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         try:
             key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
             ctype = (request.headers.get("content-type") or "").lower()
+            collection_id: Optional[str] = None
+            new_collection_title: Optional[str] = None
+            attach_source = True
             if "application/json" in ctype:
                 body = await _json_body(request)
                 filename = _sanitize_label(str(body.get("filename") or "upload.pdf"), "upload.pdf")
                 lang = str(body.get("language") or "en-IN")
                 doc_type = str(body.get("content_type") or "printed")
-                pdf_bytes = _decode_b64_payload(str(body.get("data_base64") or ""), MAX_PDF_BYTES, "PDF")
+                collection_id = str(body.get("collection_id") or "").strip() or None
+                new_collection_title = str(body.get("new_collection_title") or "").strip() or None
+                if "attach_source" in body:
+                    attach_source = bool(body.get("attach_source"))
+                pdf_bytes = _decode_b64_payload(str(body.get("data_base64") or ""), MAX_PDF_BYTES, "PDF/Image")
             else:
                 filename = _sanitize_label(unquote(request.headers.get("x-filename") or "upload.pdf"), "upload.pdf")
                 lang = unquote(request.headers.get("x-language") or "en-IN")
                 doc_type = unquote(request.headers.get("x-doc-type") or "printed")
+                collection_id = unquote(request.headers.get("x-collection-id") or "").strip() or None
+                new_collection_title = unquote(request.headers.get("x-new-collection-title") or "").strip() or None
+                if (request.headers.get("x-attach-source") or "").strip() in ("0", "false", "no"):
+                    attach_source = False
                 pdf_bytes = await request.body()
                 if not pdf_bytes or len(pdf_bytes) > MAX_PDF_BYTES:
-                    raise ValueError("Invalid or oversized PDF file.")
+                    raise ValueError("Invalid or oversized PDF/image file.")
             parsed = await run_in_threadpool(lambda: _run_with_user_key(key, lambda: parse_pdf_with_doc_ai(pdf_bytes, filename=filename, language=lang, content_type=doc_type)))
-            proposals = [
-                get_store().propose_new_chapter(user["user_id"], c["title"], c["content"], section_id="pdf-imports", section_title="PDF Imports", source="doc-ai")
-                for c in (parsed.get("chapters") or [])
-            ]
-            return {"proposal_count": len(proposals), "proposals": proposals}
+            st = get_store()
+            if new_collection_title and hasattr(st, "create_collection"):
+                col = await run_in_threadpool(lambda: st.create_collection(user["user_id"], new_collection_title))
+                collection_id = col["id"]
+            stored_doc = None
+            if attach_source and hasattr(st, "store_document"):
+                combined = "\n\n---\n\n".join(c["content"] for c in (parsed.get("chapters") or []))
+                doc_res = await run_in_threadpool(
+                    lambda: st.store_document(user["user_id"], pdf_bytes, filename, source_kind="import", extracted_text=combined)
+                )
+                stored_doc = doc_res["document"]
+            proposals = []
+            for c in (parsed.get("chapters") or []):
+                p_kwargs: Dict[str, Any] = {"section_id": "pdf-imports", "section_title": "PDF Imports", "source": "doc-ai"}
+                if collection_id:
+                    p_kwargs["collection_id"] = collection_id
+                if stored_doc:
+                    p_kwargs["source_document_id"] = stored_doc["id"]
+                proposals.append(st.propose_new_chapter(user["user_id"], c["title"], c["content"], **p_kwargs))
+            out: Dict[str, Any] = {"proposal_count": len(proposals), "proposals": proposals}
+            if stored_doc:
+                out["document"] = stored_doc
+            return out
+        except HTTPException:
+            raise
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/ai/doc-ai/extract")
+    async def api_doc_ai_extract(request: Request, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
+            ctype = (request.headers.get("content-type") or "").lower()
+            instructions: Optional[str] = None
+            schema: Optional[Any] = None
+            vision_model = DEFAULT_VISION_MODEL
+            auto_orient = True
+            collection_id: Optional[str] = None
+            new_collection_title: Optional[str] = None
+            attach_source = True
+            if "application/json" in ctype:
+                body = await _json_body(request)
+                filename = _sanitize_label(str(body.get("filename") or "upload.png"), "upload.png")
+                lang = str(body.get("language") or "en-IN")
+                mode = str(body.get("mode") or "basic")
+                collection_id = str(body.get("collection_id") or "").strip() or None
+                new_collection_title = str(body.get("new_collection_title") or "").strip() or None
+                if "attach_source" in body:
+                    attach_source = bool(body.get("attach_source"))
+                if body.get("vision_model"):
+                    vision_model = str(body.get("vision_model")).strip()
+                raw_instr = body.get("instructions")
+                if isinstance(raw_instr, str) and raw_instr.strip():
+                    instructions = raw_instr
+                raw_schema = body.get("schema")
+                if raw_schema is not None and str(raw_schema).strip() != "":
+                    schema = raw_schema
+                if "auto_orient" in body:
+                    auto_orient = bool(body.get("auto_orient"))
+                file_bytes = _decode_b64_payload(str(body.get("data_base64") or ""), MAX_EXTRACT_BYTES, "Image/PDF")
+            else:
+                filename = _sanitize_label(unquote(request.headers.get("x-filename") or "upload.png"), "upload.png")
+                lang = unquote(request.headers.get("x-language") or "en-IN")
+                mode = unquote(request.headers.get("x-extract-mode") or "basic")
+                collection_id = unquote(request.headers.get("x-collection-id") or "").strip() or None
+                new_collection_title = unquote(request.headers.get("x-new-collection-title") or "").strip() or None
+                if (request.headers.get("x-attach-source") or "").strip() in ("0", "false", "no"):
+                    attach_source = False
+                hdr_vmodel = unquote(request.headers.get("x-vision-model") or "").strip()
+                if hdr_vmodel:
+                    vision_model = hdr_vmodel
+                hdr_instr = unquote(request.headers.get("x-instructions") or "").strip()
+                if hdr_instr:
+                    instructions = hdr_instr
+                hdr_schema = unquote(request.headers.get("x-schema") or "").strip()
+                if hdr_schema:
+                    schema = hdr_schema
+                if request.headers.get("x-auto-orient") in ("0", "false", "no"):
+                    auto_orient = False
+                file_bytes = await request.body()
+                if not file_bytes or len(file_bytes) > MAX_EXTRACT_BYTES:
+                    raise ValueError("Invalid or oversized file (max 15 MB).")
+
+            if mode == "vision":
+                extracted = await run_in_threadpool(
+                    lambda: _run_with_user_key(
+                        key,
+                        lambda: extract_with_vision_v2(
+                            file_bytes,
+                            filename=filename,
+                            language=lang,
+                            vision_model=vision_model,
+                            instructions=instructions,
+                            auto_orient=auto_orient,
+                        ),
+                    )
+                )
+            else:
+                extracted = await run_in_threadpool(
+                    lambda: _run_with_user_key(
+                        key,
+                        lambda: extract_with_doc_ai(
+                            file_bytes,
+                            filename=filename,
+                            language=lang,
+                            mode=mode,
+                            instructions=instructions,
+                            schema=schema,
+                            auto_orient=auto_orient,
+                        ),
+                    )
+                )
+            st = get_store()
+            if new_collection_title and hasattr(st, "create_collection"):
+                col = await run_in_threadpool(lambda: st.create_collection(user["user_id"], new_collection_title))
+                collection_id = col["id"]
+            stored_doc = None
+            if attach_source and hasattr(st, "store_document"):
+                doc_res = await run_in_threadpool(
+                    lambda: st.store_document(
+                        user["user_id"],
+                        file_bytes,
+                        filename,
+                        mime_type=extracted.get("mime_type") or "",
+                        source_kind="import",
+                        extracted_text=extracted["markdown"],
+                    )
+                )
+                stored_doc = doc_res["document"]
+            p_kwargs: Dict[str, Any] = {
+                "section_id": "extracted-scans",
+                "section_title": "Extracted Scans",
+                "source": "doc-ai-vision" if mode == "vision" else "doc-ai-extract",
+            }
+            if collection_id:
+                p_kwargs["collection_id"] = collection_id
+            if stored_doc:
+                p_kwargs["source_document_id"] = stored_doc["id"]
+            proposal = await run_in_threadpool(
+                lambda: st.propose_new_chapter(
+                    user["user_id"],
+                    extracted["title"],
+                    extracted["markdown"],
+                    **p_kwargs,
+                )
+            )
+            out: Dict[str, Any] = {
+                "proposal_count": 1,
+                "proposals": [proposal],
+                "job_id": extracted["job_id"],
+                "engine": extracted.get("engine", "doc-ai-extract"),
+                "model": extracted["model"],
+                "mode": extracted["mode"],
+                "mime_type": extracted["mime_type"],
+                "language_code": extracted["language_code"],
+                "pages_read": extracted.get("pages_read"),
+                "page_modes": extracted.get("page_modes"),
+                "avg_confidence": extracted["avg_confidence"],
+                "field_annotations": extracted["field_annotations"],
+                "result": extracted["result"],
+                "annotations": extracted["annotations"],
+                "source_map": extracted.get("source_map"),
+                "usage": extracted.get("usage"),
+                "generated_schema": extracted.get("generated_schema"),
+            }
+            if stored_doc:
+                out["document"] = stored_doc
+            return out
         except HTTPException:
             raise
         except Exception as exc:
@@ -839,28 +1595,84 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         except Exception as exc:
             return _map_exception(exc)
 
+    @app.get("/api/ai/translate/languages")
+    async def api_ai_translate_languages(_user: Dict[str, Any] = Depends(require_user)):
+        return get_translation_capabilities()
+
     @app.post("/api/ai/translate")
     async def api_ai_translate(request: Request, user: Dict[str, Any] = Depends(require_user)):
         body = await _json_body(request)
         try:
-            key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
-            cid, title, content = await run_in_threadpool(lambda: _chapter_or_body(user["user_id"], body))
-            res = await run_in_threadpool(
-                lambda: _run_with_user_key(
-                    key,
+            uid = user["user_id"]
+            st = get_store()
+            cid, title, content = await run_in_threadpool(lambda: _chapter_or_body(uid, body))
+            target_language = str(body.get("target_language") or "hi-IN")
+            source_language = str(body.get("source_language") or "auto")
+            style = str(body.get("style") or "formal")
+            model_opt = str(body.get("model") or "").strip() or None
+            numerals_format = str(body.get("numerals_format") or "").strip() or None
+            output_script = str(body.get("output_script") or "").strip() or None
+            preserve_markdown = bool(body.get("preserve_markdown", True))
+            force_refresh = bool(body.get("force_refresh", False))
+            plan_only = bool(body.get("plan_only", False))
+            assemble_only = bool(body.get("assemble_only", False))
+            raw_chunk_index = body.get("chunk_index")
+            chunk_index = int(raw_chunk_index) if raw_chunk_index is not None else None
+
+            if plan_only:
+                return await run_in_threadpool(
                     lambda: translate_chapter(
                         title, content,
-                        target_language=str(body.get("target_language") or "hi-IN"),
-                        source_language=str(body.get("source_language") or "auto"),
-                        style=str(body.get("style") or "formal"),
-                        force_refresh=bool(body.get("force_refresh", False)),
-                    ),
+                        target_language=target_language,
+                        source_language=source_language,
+                        style=style,
+                        model=model_opt,
+                        numerals_format=numerals_format,
+                        output_script=output_script,
+                        preserve_markdown=preserve_markdown,
+                        plan_only=True,
+                    )
                 )
-            )
-            if body.get("create_pr") and cid:
+
+            if assemble_only:
+                seg_dict = body.get("translated_segments")
+                if not isinstance(seg_dict, dict):
+                    raise ValueError("translated_segments object is required for assemble_only.")
+                res = await run_in_threadpool(
+                    lambda: assemble_translated_document(
+                        title, content, seg_dict,
+                        target_language=target_language,
+                        source_language_code=str(body.get("source_language_code") or source_language or "en-IN"),
+                        style=style,
+                        model=model_opt,
+                        numerals_format=numerals_format,
+                        output_script=output_script,
+                        preserve_markdown=preserve_markdown,
+                    )
+                )
+            else:
+                key = await run_in_threadpool(lambda: _require_user_sarvam_key(uid))
+                res = await run_in_threadpool(
+                    lambda: _run_with_user_key_and_cache(
+                        st, uid, key,
+                        lambda: translate_chapter(
+                            title, content,
+                            target_language=target_language,
+                            source_language=source_language,
+                            style=style,
+                            model=model_opt,
+                            numerals_format=numerals_format,
+                            output_script=output_script,
+                            preserve_markdown=preserve_markdown,
+                            chunk_index=chunk_index,
+                            force_refresh=force_refresh,
+                        ),
+                    )
+                )
+            if body.get("create_pr") and cid and chunk_index is None:
                 return await run_in_threadpool(
-                    lambda: get_store().propose_chapter_edit(
-                        user["user_id"], cid, res["proposed_content"],
+                    lambda: st.propose_chapter_edit(
+                        uid, cid, res["proposed_content"],
                         res["summary"], res.get("rationale", ""),
                         kind="translation", source="sarvam-translate", base_sha256=res.get("base_sha256"),
                     )
@@ -1145,6 +1957,481 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             )
         except HTTPException:
             raise
+        except Exception as exc:
+            return _map_exception(exc)
+
+    # ---- AI Learning Workspace Endpoints (Strictly User-Scoped & BYOK) ----
+
+    @app.get("/api/learning/dashboard")
+    async def api_learning_dashboard(user: Dict[str, Any] = Depends(require_user)):
+        try:
+            return await run_in_threadpool(lambda: get_store().get_learning_dashboard(user["user_id"]))
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.get("/api/learning/chapter/{chapter_id}")
+    async def api_learning_chapter_workspace(chapter_id: str, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            uid = user["user_id"]
+            st = get_store()
+
+            def build():
+                ch = st.read_chapter(uid, chapter_id)
+                topics = st.list_topics(uid, chapter_id=chapter_id)
+                materials = st.list_learning_materials(uid, chapter_id)
+                flashcards = st.list_flashcards(uid, chapter_id=chapter_id)
+                assessments = st.list_assessments(uid, chapter_id=chapter_id)
+                doc_val = learning_engine.validate_document_text(ch["content"], ch["title"])
+                warnings = learning_engine.validate_extracted_structure(topics, ch["content"]) if topics else doc_val["warnings"]
+                all_topics = st.list_topics(uid)
+                chapters_map = {c["id"]: c.get("title", "") for c in st.list_chapters(uid)}
+                duplicates = [
+                    d for d in learning_engine.detect_duplicate_questions(
+                        [{**t, "chapterTitle": chapters_map.get(t.get("chapterId"), "")} for t in all_topics if t.get("kind") in ("question", "subquestion")]
+                    )
+                    if d["first"]["chapterId"] == chapter_id or d["second"]["chapterId"] == chapter_id
+                ]
+                return {
+                    "chapter": {
+                        "id": ch["id"],
+                        "title": ch["title"],
+                        "sourcePages": ch.get("sourcePages", ""),
+                        "base_sha256": ch.get("base_sha256", ""),
+                    },
+                    "topics": topics,
+                    "materials": materials,
+                    "flashcards": flashcards,
+                    "assessments": assessments,
+                    "validation": {
+                        "warnings": warnings,
+                        "datasets": doc_val["datasets"],
+                        "tables_count": doc_val["tables_count"],
+                        "formulas_count": doc_val["formulas_count"],
+                    },
+                    "duplicateQuestions": duplicates,
+                }
+
+            return await run_in_threadpool(build)
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/learning/chapters/{chapter_id}/extract-structure")
+    async def api_learning_extract_structure(chapter_id: str, request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            uid = user["user_id"]
+            st = get_store()
+            use_ai = bool(body.get("use_ai", True))
+            ch = await run_in_threadpool(lambda: st.read_chapter(uid, chapter_id))
+            if use_ai:
+                key = await run_in_threadpool(lambda: _require_user_sarvam_key(uid))
+                extracted = await run_in_threadpool(
+                    lambda: _run_with_user_key(
+                        key,
+                        lambda: learning_ai.extract_document_structure(ch["title"], ch["content"], model=body.get("model")),
+                    )
+                )
+            else:
+                extracted = await run_in_threadpool(lambda: learning_engine.extract_structure_heuristic(ch["title"], ch["content"]))
+            saved_topics = await run_in_threadpool(lambda: st.replace_chapter_topics(uid, chapter_id, extracted["topics"]))
+            return {
+                "topics": saved_topics,
+                "warnings": extracted.get("warnings") or [],
+                "datasets": extracted.get("datasets") or [],
+                "tables_count": extracted.get("tables_count", 0),
+                "formulas_count": extracted.get("formulas_count", 0),
+                "engine": extracted.get("engine", "heuristic"),
+                "model": extracted.get("model"),
+                "prompt_version": extracted.get("prompt_version"),
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/learning/chapters/{chapter_id}/topics/approve")
+    async def api_learning_approve_topics(chapter_id: str, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            topics = await run_in_threadpool(lambda: get_store().approve_chapter_topics(user["user_id"], chapter_id))
+            return {"topics": topics}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/learning/chapters/{chapter_id}/topics")
+    async def api_learning_create_topic(chapter_id: str, request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            created = await run_in_threadpool(lambda: get_store().create_topic(user["user_id"], chapter_id, body))
+            return JSONResponse(status_code=201, content=created)
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.put("/api/learning/topics/{topic_id}")
+    async def api_learning_update_topic(topic_id: str, request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            updated = await run_in_threadpool(lambda: get_store().update_topic(user["user_id"], topic_id, body))
+            return updated
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.delete("/api/learning/topics/{topic_id}")
+    async def api_learning_delete_topic(topic_id: str, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            await run_in_threadpool(lambda: get_store().delete_topic(user["user_id"], topic_id))
+            return {"ok": True}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/learning/validate-math")
+    async def api_learning_validate_math(request: Request, _user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            if body.get("classes") and body.get("frequencies"):
+                classes = [(float(c[0]), float(c[1])) for c in body["classes"]]
+                freqs = [float(f) for f in body["frequencies"]]
+                return learning_engine.compute_grouped_statistics(classes, freqs)
+            if body.get("expression"):
+                val = learning_engine.safe_eval_expression(str(body["expression"]))
+                res: Dict[str, Any] = {"expression": str(body["expression"]), "result": val, "verified_by": "python-deterministic"}
+                if body.get("claimed") is not None:
+                    res["check"] = learning_engine.verify_numerical_claim(val, float(body["claimed"]), float(body.get("tolerance") or 0.05))
+                return res
+            nums = [float(v) for v in (body.get("numbers") or [])]
+            stats = learning_engine.compute_statistics(nums)
+            if body.get("claimed") is not None and body.get("operation"):
+                op_res = learning_engine.compute_operation(str(body["operation"]), numbers=nums)
+                expected = op_res["expected_value"]
+                stats["check"] = learning_engine.verify_numerical_claim(float(expected), float(body["claimed"]), float(body.get("tolerance") or 0.05))
+                stats["operation"] = op_res.get("operation")
+            return stats
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.get("/api/learning/topics/{topic_id}/pack")
+    async def api_learning_get_pack(topic_id: str, language: str = "en-IN", user: Dict[str, Any] = Depends(require_user)):
+        try:
+            pack = await run_in_threadpool(lambda: get_store().get_learning_material(user["user_id"], topic_id, language=language))
+            return {"pack": pack}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/learning/topics/{topic_id}/generate-pack")
+    async def api_learning_generate_pack(topic_id: str, request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            uid = user["user_id"]
+            st = get_store()
+            language = str(body.get("language") or "en-IN")
+            force_refresh = bool(body.get("force_refresh", False))
+            topic = await run_in_threadpool(lambda: st.get_topic(uid, topic_id))
+            ch = await run_in_threadpool(lambda: st.read_chapter(uid, topic["chapterId"]))
+            source_sha = ch.get("base_sha256") or ""
+
+            if not force_refresh:
+                cached = await run_in_threadpool(lambda: st.get_learning_material(uid, topic_id, language=language))
+                if cached and cached.get("sourceSha256") == source_sha and cached.get("promptVersion") == learning_ai.PROMPT_VERSION:
+                    return {**cached, "cached": True}
+
+            key = await run_in_threadpool(lambda: _require_user_sarvam_key(uid))
+            gen = await run_in_threadpool(
+                lambda: _run_with_user_key(
+                    key,
+                    lambda: learning_ai.generate_topic_learning_pack(
+                        ch["title"], ch["content"], topic, language=language, model=body.get("model"),
+                    ),
+                )
+            )
+            saved = await run_in_threadpool(
+                lambda: st.save_learning_material(
+                    uid, ch["id"], topic_id,
+                    language=language,
+                    model=gen["model"],
+                    prompt_version=gen["prompt_version"],
+                    source_sha256=source_sha,
+                    material=gen["material"],
+                )
+            )
+            return {**saved, "cached": False}
+        except HTTPException:
+            raise
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/learning/chapters/{chapter_id}/flashcards/generate")
+    async def api_learning_generate_flashcards(chapter_id: str, request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            uid = user["user_id"]
+            st = get_store()
+            ch = await run_in_threadpool(lambda: st.read_chapter(uid, chapter_id))
+            topic_id = str(body.get("topic_id") or "").strip() or None
+            topic = await run_in_threadpool(lambda: st.get_topic(uid, topic_id)) if topic_id else None
+            key = await run_in_threadpool(lambda: _require_user_sarvam_key(uid))
+            gen = await run_in_threadpool(
+                lambda: _run_with_user_key(
+                    key,
+                    lambda: learning_ai.generate_flashcards(
+                        ch["title"], ch["content"], topic=topic,
+                        count=int(body.get("count") or 8),
+                        language=str(body.get("language") or "en-IN"),
+                        model=body.get("model"),
+                    ),
+                )
+            )
+            saved = await run_in_threadpool(
+                lambda: st.create_flashcards_bulk(uid, chapter_id, gen["cards"], topic_id=topic_id)
+            )
+            return {"cards": saved, "count": len(saved), "model": gen["model"], "prompt_version": gen["prompt_version"]}
+        except HTTPException:
+            raise
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.get("/api/learning/flashcards")
+    async def api_learning_list_flashcards(
+        chapter_id: str = "",
+        topic_id: str = "",
+        due_only: int = 0,
+        status: str = "",
+        user: Dict[str, Any] = Depends(require_user),
+    ):
+        try:
+            cards = await run_in_threadpool(
+                lambda: get_store().list_flashcards(
+                    user["user_id"],
+                    chapter_id=chapter_id or None,
+                    topic_id=topic_id or None,
+                    due_only=bool(due_only),
+                    status=status or None,
+                )
+            )
+            return {"cards": cards}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/learning/flashcards")
+    async def api_learning_create_flashcard(request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            chapter_id = str(body.get("chapter_id") or "").strip()
+            if not chapter_id:
+                raise ValueError("chapter_id is required.")
+            saved = await run_in_threadpool(
+                lambda: get_store().create_flashcards_bulk(user["user_id"], chapter_id, [body], topic_id=body.get("topic_id") or None)
+            )
+            if not saved:
+                raise ValueError("Flashcard front and back text are required.")
+            return JSONResponse(status_code=201, content=saved[0])
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/learning/flashcards/{card_id}/review")
+    async def api_learning_review_flashcard(card_id: str, request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            rating = str(body.get("rating") or "").strip().lower()
+            return await run_in_threadpool(lambda: get_store().review_flashcard(user["user_id"], card_id, rating))
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.delete("/api/learning/flashcards/{card_id}")
+    async def api_learning_delete_flashcard(card_id: str, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            await run_in_threadpool(lambda: get_store().delete_flashcard(user["user_id"], card_id))
+            return {"ok": True}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/learning/assessments/generate")
+    async def api_learning_generate_assessment(request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            uid = user["user_id"]
+            st = get_store()
+            mode = str(body.get("mode") or "quiz")
+            chapter_id = str(body.get("chapter_id") or "").strip()
+            if not chapter_id:
+                chs = await run_in_threadpool(lambda: st.list_chapters(uid))
+                if not chs:
+                    raise ValueError("Upload or create a chapter first.")
+                chapter_id = chs[0]["id"]
+            ch = await run_in_threadpool(lambda: st.read_chapter(uid, chapter_id))
+            ch_topics = await run_in_threadpool(lambda: st.list_topics(uid, chapter_id=chapter_id))
+            if mode == "weak_topics":
+                weak = [t for t in ch_topics if t.get("masteryStatus") == "weak"]
+                if not weak:
+                    all_weak = [t for t in (await run_in_threadpool(lambda: st.list_topics(uid))) if t.get("masteryStatus") == "weak"]
+                    if all_weak:
+                        weak = all_weak
+                        chapter_id = weak[0]["chapterId"]
+                        ch = await run_in_threadpool(lambda: st.read_chapter(uid, chapter_id))
+                target_topics = weak or ch_topics
+            else:
+                target_topics = ch_topics
+
+            key = await run_in_threadpool(lambda: _require_user_sarvam_key(uid))
+            gen = await run_in_threadpool(
+                lambda: _run_with_user_key(
+                    key,
+                    lambda: learning_ai.generate_assessment(
+                        ch["title"], ch["content"],
+                        topics=target_topics,
+                        mode=mode,
+                        difficulty=str(body.get("difficulty") or "medium"),
+                        num_mcq=int(body.get("num_mcq") if body.get("num_mcq") is not None else 4),
+                        num_short=int(body.get("num_short") if body.get("num_short") is not None else 2),
+                        num_long=int(body.get("num_long") if body.get("num_long") is not None else 0),
+                        num_numerical=int(body.get("num_numerical") if body.get("num_numerical") is not None else 0),
+                        total_marks=body.get("total_marks"),
+                        time_limit_min=int(body.get("time_limit_min") if body.get("time_limit_min") is not None else 25),
+                        language=str(body.get("language") or "en-IN"),
+                        model=body.get("model"),
+                    ),
+                )
+            )
+            saved = await run_in_threadpool(lambda: st.save_assessment(uid, chapter_id, gen))
+            return saved
+        except HTTPException:
+            raise
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.get("/api/learning/assessments")
+    async def api_learning_list_assessments(chapter_id: str = "", user: Dict[str, Any] = Depends(require_user)):
+        try:
+            items = await run_in_threadpool(lambda: get_store().list_assessments(user["user_id"], chapter_id=chapter_id or None))
+            return {"assessments": items}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.get("/api/learning/assessments/{assessment_id}")
+    async def api_learning_get_assessment(assessment_id: str, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            return await run_in_threadpool(lambda: get_store().get_assessment(user["user_id"], assessment_id))
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.delete("/api/learning/assessments/{assessment_id}")
+    async def api_learning_delete_assessment(assessment_id: str, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            await run_in_threadpool(lambda: get_store().delete_assessment(user["user_id"], assessment_id))
+            return {"ok": True}
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.post("/api/learning/assessments/{assessment_id}/submit")
+    async def api_learning_submit_assessment(assessment_id: str, request: Request, user: Dict[str, Any] = Depends(require_user)):
+        body = await _json_body(request)
+        try:
+            uid = user["user_id"]
+            st = get_store()
+            asmt = await run_in_threadpool(lambda: st.get_assessment(uid, assessment_id))
+            answers = body.get("answers") or {}
+            ch = await run_in_threadpool(lambda: st.read_chapter(uid, asmt["chapterId"])) if asmt.get("chapterId") else {"title": asmt["title"], "content": ""}
+            questions = asmt.get("questions") or []
+            needs_ai = any(
+                q.get("kind") in ("short", "long") and str(answers.get(q["id"]) or "").strip()
+                for q in questions
+            )
+            user_key = await run_in_threadpool(lambda: _require_user_sarvam_key(uid)) if needs_ai else None
+
+            def grade_all():
+                from datetime import datetime, timezone
+                results = []
+                earned_total = 0.0
+                possible_total = 0.0
+                weak_labels = []
+                for q in questions:
+                    qid = q["id"]
+                    ans = answers.get(qid)
+                    kind = q.get("kind", "mcq")
+                    if kind == "mcq":
+                        res = learning_engine.grade_mcq_answer(q, ans)
+                        ev_type = "mcq"
+                    elif kind == "numerical":
+                        res = learning_engine.grade_numerical_answer(q, ans)
+                        ev_type = "numerical"
+                    else:
+                        if str(ans or "").strip() and user_key:
+                            res = _run_with_user_key(
+                                user_key,
+                                lambda q=q, ans=ans: learning_ai.evaluate_descriptive_answer(
+                                    ch["title"], ch["content"],
+                                    q["prompt"], q.get("model_answer", ""), q.get("rubric_points") or [],
+                                    str(ans), float(q.get("marks") or 5),
+                                    language=asmt.get("language") or "en-IN",
+                                    model=body.get("model"),
+                                ),
+                            )
+                        else:
+                            res = {
+                                "kind": kind,
+                                "marks_earned": 0.0,
+                                "marks_possible": float(q.get("marks") or 5),
+                                "score_pct": 0.0,
+                                "verdict": "No answer submitted.",
+                                "strengths": [],
+                                "missed_points": q.get("rubric_points") or [],
+                                "why_wrong_or_missing": "Answer box was left blank.",
+                                "improved_answer": q.get("model_answer", ""),
+                            }
+                        ev_type = "descriptive"
+                    earned_total += float(res["marks_earned"])
+                    possible_total += float(res["marks_possible"])
+                    if res["score_pct"] < 60.0 and q.get("topic_label"):
+                        weak_labels.append(q["topic_label"])
+                    results.append({
+                        "questionId": qid,
+                        "kind": kind,
+                        "topicId": q.get("topic_id"),
+                        "topicLabel": q.get("topic_label", ""),
+                        **res,
+                    })
+                    st.record_learning_event(
+                        uid,
+                        chapter_id=asmt.get("chapterId") or "",
+                        topic_id=q.get("topic_id") or None,
+                        event_type=ev_type,
+                        score_pct=float(res["score_pct"]),
+                        marks_earned=float(res["marks_earned"]),
+                        marks_possible=float(res["marks_possible"]),
+                        meta={"assessment_id": assessment_id, "question_id": qid},
+                    )
+                pct = round((earned_total / possible_total) * 100.0, 1) if possible_total > 0 else 0.0
+                attempt = {
+                    "submittedAt": datetime.now(timezone.utc).isoformat(),
+                    "marksEarned": round(earned_total, 2),
+                    "marksPossible": round(possible_total, 2),
+                    "percent": pct,
+                    "results": results,
+                    "weakTopicLabels": sorted(set(weak_labels)),
+                }
+                saved = st.record_assessment_attempt(uid, assessment_id, attempt)
+                return {"assessment": saved, "attempt": attempt}
+
+            return await run_in_threadpool(grade_all)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            return _map_exception(exc)
+
+    @app.get("/api/learning/chapters/{chapter_id}/export-pack")
+    async def api_learning_export_pack(chapter_id: str, user: Dict[str, Any] = Depends(require_user)):
+        try:
+            uid = user["user_id"]
+            st = get_store()
+
+            def build_md():
+                ch = st.read_chapter(uid, chapter_id)
+                topics = st.list_topics(uid, chapter_id=chapter_id)
+                mats = {m["topicId"]: m for m in st.list_learning_materials(uid, chapter_id)}
+                cards = st.list_flashcards(uid, chapter_id=chapter_id)
+                val = learning_engine.validate_extracted_structure(topics, ch["content"])
+                md = learning_engine.export_study_pack_markdown(ch, topics, mats, cards, val)
+                return {"filename": f"{ch['id']}-study-pack.md", "markdown": md}
+
+            return await run_in_threadpool(build_md)
         except Exception as exc:
             return _map_exception(exc)
 

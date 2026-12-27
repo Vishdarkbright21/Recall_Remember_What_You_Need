@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#0F766E" />
-  <title>Recall — Read, Quiz, Remember</title>
+  <title>Recall — Learn it. Understand it. Remember it.</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -15,7 +15,7 @@
         <div class="brand-mark" aria-hidden="true">R</div>
         <div>
           <div class="brand-name">Recall</div>
-          <div class="brand-sub">read, quiz, remember</div>
+          <div class="brand-sub">Learn · Practice · Remember</div>
         </div>
       </div>
 
@@ -25,7 +25,7 @@
       </div>
 
       <div class="search-wrap">
-        <input id="search-input" class="input search-input" type="search" placeholder="Search... (Ctrl+K)" aria-label="Search chapters, notes, and quizzes" autocomplete="off" />
+        <input id="search-input" class="input search-input" type="search" placeholder="Search... (Ctrl+K)" aria-label="Search collections, chapters, files, notes, and quizzes" autocomplete="off" />
         <div id="search-results" class="search-results" hidden role="listbox" aria-label="Search results"></div>
       </div>
 
@@ -34,40 +34,115 @@
       </button>
       <div id="sync-queue-panel" class="sync-queue-panel" hidden></div>
 
-      <div class="sidebar-actions">
-        <button class="btn btn-primary btn-block" id="upload-pdf-btn" type="button">Upload PDF (Local)</button>
-        <input id="pdf-input" type="file" accept="application/pdf,.pdf" hidden />
-        <div class="inline-controls">
-          <select id="doc-ai-type-select" class="select select-sm" aria-label="Document AI PDF type" title="PDF type for Sarvam Document AI">
-            <option value="printed">Printed</option>
-            <option value="handwritten">Handwritten</option>
-            <option value="mixed">Mixed</option>
-          </select>
-          <button class="btn btn-secondary btn-sm" id="doc-ai-pdf-btn" type="button" style="flex:1" title="Parse scanned/handwritten/table PDFs via Sarvam Document AI into Pull Requests">Smart PDF (Doc AI)</button>
+      <div class="dropdown-wrap sidebar-create-wrap">
+        <button class="btn btn-primary btn-block dropdown-trigger" id="create-import-btn" type="button" aria-haspopup="menu" aria-expanded="false">
+          <span>+ Create / Import</span>
+          <span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="dropdown-menu" id="create-import-menu" role="menu" hidden>
+          <button class="dropdown-item" type="button" role="menuitem" data-create-action="blank-chapter">
+            <span class="dd-title">New Blank Chapter</span>
+            <span class="dd-sub">Create first, attach files later</span>
+          </button>
+          <button class="dropdown-item" type="button" role="menuitem" data-create-action="new-collection">
+            <span class="dd-title">New Collection</span>
+            <span class="dd-sub">Organize chapters &amp; files</span>
+          </button>
+          <div class="dropdown-sep"></div>
+          <button class="dropdown-item" type="button" role="menuitem" data-create-action="import-file">
+            <span class="dd-title">Upload PDF / Images</span>
+            <span class="dd-sub">Extract into chapters &amp; attach</span>
+          </button>
+          <button class="dropdown-item" type="button" role="menuitem" data-create-action="smart-doc-ai">
+            <span class="dd-title">Smart Doc AI</span>
+            <span class="dd-sub">Handwritten &amp; table PDFs to PR</span>
+          </button>
+          <button class="dropdown-item" type="button" role="menuitem" data-create-action="extract-modal">
+            <span class="dd-title">Extract Image / PDF</span>
+            <span class="dd-sub">Vision Markdown or structured fields</span>
+          </button>
+          <button class="dropdown-item" type="button" role="menuitem" data-create-action="import-link">
+            <span class="dd-title">Import from Link</span>
+            <span class="dd-sub">Save URL or fetch public PDF/image</span>
+          </button>
         </div>
-        <input id="doc-ai-input" type="file" accept="application/pdf,.pdf" hidden />
-        <button class="btn btn-secondary btn-block" id="new-chapter-btn" type="button">+ New Chapter</button>
       </div>
 
+      <!-- Hidden reusable inputs and buttons preserved for existing integrations -->
+      <input id="pdf-input" type="file" accept="application/pdf,image/png,image/jpeg,image/webp,.pdf,.png,.jpg,.jpeg,.webp" hidden />
+      <input id="doc-ai-input" type="file" accept="application/pdf,image/png,image/jpeg,image/webp,.pdf,.png,.jpg,.jpeg,.webp" hidden />
+      <select id="doc-ai-type-select" hidden aria-label="Document AI content type">
+        <option value="printed">Printed</option>
+        <option value="handwritten">Handwritten</option>
+        <option value="mixed">Mixed</option>
+      </select>
+      <button id="upload-pdf-btn" type="button" hidden>Upload PDF / Image</button>
+      <button id="doc-ai-pdf-btn" type="button" hidden>Smart Doc AI</button>
+      <button id="doc-ai-extract-btn" type="button" hidden>Extract Image / PDF</button>
+      <button id="new-chapter-btn" type="button" hidden>+ New Chapter</button>
+      <button id="open-dashboard-btn" type="button" hidden>My Learning</button>
+
+      <nav class="sidebar-nav" aria-label="Primary navigation">
+        <button class="sidebar-nav-btn" type="button" data-sidebar-nav="dashboard">
+          <span class="nav-ico" aria-hidden="true">⌂</span>
+          <span class="nav-label">Home</span>
+        </button>
+        <button class="sidebar-nav-btn active" type="button" data-sidebar-nav="library">
+          <span class="nav-ico" aria-hidden="true">▤</span>
+          <span class="nav-label">Library</span>
+          <span class="badge badge-offline nav-count" id="sidebar-chapter-count">0</span>
+        </button>
+        <button class="sidebar-nav-btn" type="button" data-sidebar-nav="flashcards">
+          <span class="nav-ico" aria-hidden="true">▣</span>
+          <span class="nav-label">Flashcards</span>
+          <span class="badge badge-amber nav-count" id="sidebar-due-badge" hidden>0</span>
+        </button>
+        <button class="sidebar-nav-btn" type="button" data-sidebar-nav="practice">
+          <span class="nav-ico" aria-hidden="true">☑</span>
+          <span class="nav-label">Quizzes</span>
+        </button>
+        <button class="sidebar-nav-btn" type="button" data-sidebar-nav="revise">
+          <span class="nav-ico" aria-hidden="true">↻</span>
+          <span class="nav-label">Revision</span>
+        </button>
+        <button class="sidebar-nav-btn" type="button" data-sidebar-nav="progress">
+          <span class="nav-ico" aria-hidden="true">◩</span>
+          <span class="nav-label">Progress</span>
+          <span class="badge badge-online nav-count" id="sidebar-progress-badge">0%</span>
+        </button>
+      </nav>
+
       <div class="sidebar-section-label">
-        <span>Chapters</span>
+        <span>My Collections</span>
         <div style="display:flex;align-items:center;gap:6px">
-          <span id="chapter-count" class="muted">0</span>
-          <button class="link-btn" id="sync-store-btn" type="button" title="Refresh from disk & MCP queue">Sync</button>
+          <button class="icon-btn-sm" id="add-collection-btn" type="button" title="New collection" aria-label="New collection">+</button>
+          <button class="link-btn" id="sync-store-btn" type="button" title="Refresh from store & MCP queue">Sync</button>
         </div>
       </div>
-      <nav class="chapter-list" id="chapter-list" aria-label="Chapters"></nav>
+      <nav class="collections-nav" id="collections-list" aria-label="My Collections"></nav>
 
-      <div class="sidebar-section-label">
-        <span>Pull Requests</span>
-        <span id="pr-pending-count" class="badge badge-amber">0</span>
+      <div class="sidebar-secondary-nav">
+        <button class="sidebar-nav-btn" type="button" data-sidebar-nav="prs">
+          <span class="nav-ico" aria-hidden="true">⇄</span>
+          <span class="nav-label">Pull Requests</span>
+          <span class="badge badge-amber nav-count" id="pr-pending-count">0</span>
+        </button>
+        <button class="sidebar-nav-btn" type="button" data-sidebar-nav="archive">
+          <span class="nav-ico" aria-hidden="true">▭</span>
+          <span class="nav-label">Archive</span>
+          <span class="badge badge-offline nav-count" id="sidebar-archive-count" hidden>0</span>
+        </button>
+        <button class="sidebar-nav-btn" type="button" data-sidebar-nav="trash">
+          <span class="nav-ico" aria-hidden="true">⌫</span>
+          <span class="nav-label">Trash</span>
+          <span class="badge badge-offline nav-count" id="sidebar-trash-count" hidden>0</span>
+        </button>
       </div>
-      <div class="pr-list" id="pr-list"></div>
 
       <div class="sidebar-footer">
         <div class="model-tag">
           <span id="ai-caps-tag" hidden><code id="model-name">sarvam-105b</code> · <span id="products-count">12 APIs</span> · <span id="mcp-count">29 MCP</span></span>
-          <span id="no-key-tag">AI inactive · Add key in Settings</span>
+          <span id="no-key-tag">AI inactive · Missing .env key</span>
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           <div style="display:flex;align-items:center;gap:10px">
@@ -83,18 +158,27 @@
       <header class="topbar">
         <div class="topbar-left">
           <button class="icon-btn mobile-only" id="menu-toggle" type="button" aria-label="Toggle sidebar">☰</button>
+          <button class="icon-btn desktop-only panel-toggle-btn" id="toggle-left-sidebar-btn" type="button" title="Collapse or expand left sidebar (Ctrl+B)" aria-label="Toggle left sidebar" aria-pressed="false">◧</button>
+          <button class="icon-btn panel-toggle-btn" id="toggle-collection-panel-btn" type="button" title="Show or hide collection list" aria-label="Toggle collection list" aria-pressed="false" hidden>☰</button>
           <div class="breadcrumb">
-            <span class="muted">Book</span>
+            <span class="muted" id="breadcrumb-prefix">Library</span>
             <span class="muted">/</span>
-            <span id="topbar-title" class="topbar-title">Select a chapter</span>
+            <span class="muted" id="breadcrumb-collection" hidden></span>
+            <span class="muted" id="breadcrumb-collection-sep" hidden>/</span>
+            <span id="topbar-title" class="topbar-title">My Library</span>
           </div>
         </div>
         <div class="topbar-right">
           <select id="language-select" class="select" aria-label="Study language"></select>
-          <button class="btn btn-ghost" id="detect-lang-btn" type="button" title="Detect language (Sarvam Language ID)">Detect</button>
-          <button class="btn btn-ghost" id="tts-btn" type="button" title="Read aloud (Sarvam Bulbul TTS)">Read Aloud</button>
-          <button class="btn btn-ghost" id="edit-toggle-btn" type="button">Edit</button>
-          <button class="btn btn-ghost danger-text" id="delete-chapter-btn" type="button" title="Delete chapter">Delete</button>
+          <div id="topbar-chapter-actions" class="topbar-chapter-actions">
+            <button class="btn btn-ghost btn-sm" id="detect-lang-btn" type="button" title="Detect language (Sarvam Language ID)">Detect</button>
+            <button class="btn btn-ghost btn-sm" id="tts-btn" type="button" title="Read aloud (Sarvam Bulbul TTS)">Read Aloud</button>
+            <button class="btn btn-ghost btn-sm" id="move-chapter-btn" type="button" title="Move chapter to another collection">Move</button>
+            <button class="btn btn-ghost btn-sm" id="edit-toggle-btn" type="button">Edit</button>
+            <button class="btn btn-ghost btn-sm" id="archive-chapter-btn" type="button" title="Archive chapter">Archive</button>
+            <button class="btn btn-ghost btn-sm danger-text" id="delete-chapter-btn" type="button" title="Move chapter to Trash">Trash</button>
+          </div>
+          <button class="icon-btn desktop-only panel-toggle-btn" id="toggle-right-panel-btn" type="button" title="Collapse or expand AI panel (Ctrl+J)" aria-label="Toggle AI panel" aria-pressed="false">◨</button>
         </div>
       </header>
 
@@ -118,107 +202,177 @@
 
       <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-      <div id="pending-pr-banner" class="pr-banner" hidden>
-        <div>
-          <strong>AI Edit Waiting for Approval:</strong>
-          <span id="pending-pr-banner-text"></span>
-        </div>
-        <button class="btn btn-amber" id="review-pending-btn" type="button">Review Diff</button>
-      </div>
+      <div class="workspace-body" id="workspace-body">
+        <aside class="collection-panel" id="collection-panel" aria-label="Collection browser" hidden></aside>
 
-      <section class="content-scroll" id="reader-view">
-        <article class="chapter-article">
-          <div class="chapter-meta-row">
-            <div class="chapter-meta" id="chapter-meta"></div>
-            <div class="meta-badges">
-              <span class="badge badge-offline" id="detected-lang-badge" hidden></span>
-              <span class="badge badge-prism" id="prism-triage-badge" hidden></span>
-              <button class="btn btn-ghost btn-sm" id="prism-triage-btn" type="button" title="Instant difficulty &amp; study-mode triage via Sarvam Prism">Prism Triage</button>
-            </div>
-          </div>
-          <h1 class="chapter-heading" id="chapter-heading"></h1>
-          <div class="bilingual-bar" id="bilingual-bar" hidden>
-            <div class="bilingual-modes" role="group" aria-label="Reading view mode">
-              <button class="mode-btn active" data-reader-mode="original" type="button">Original</button>
-              <button class="mode-btn" data-reader-mode="translated" type="button">Translation</button>
-              <button class="mode-btn" data-reader-mode="split" type="button">Split</button>
-            </div>
-            <div class="bilingual-controls">
-              <select id="translate-style-select" class="select select-sm" aria-label="Translation style">
-                <option value="formal">Formal (Textbook)</option>
-                <option value="colloquial">Spoken (Natural)</option>
-                <option value="code-mixed" selected>Code-Mixed (Hinglish)</option>
-              </select>
-              <button class="btn btn-secondary btn-sm" id="translate-view-btn" type="button">Translate</button>
-            </div>
-          </div>
-          <nav class="chapter-toc" id="chapter-toc" aria-label="On this page" hidden></nav>
-          <div class="prose" id="chapter-body"></div>
-        </article>
-      </section>
+        <div class="workspace-content-col">
+          <nav class="mode-nav" id="mode-nav" aria-label="Chapter workspace modes">
+            <button class="mode-nav-btn active" data-workspace-view="reader" type="button">Read</button>
+            <button class="mode-nav-btn" data-workspace-view="learn" type="button">Learn</button>
+            <button class="mode-nav-btn" data-workspace-view="practice" type="button">Practice</button>
+            <button class="mode-nav-btn" data-workspace-view="flashcards" type="button">Flashcards <span class="badge badge-amber mode-badge" id="nav-due-badge" hidden>0</span></button>
+            <button class="mode-nav-btn" data-workspace-view="revise" type="button">Revise</button>
+            <button class="mode-nav-btn" data-workspace-view="dashboard" type="button">Dashboard</button>
+          </nav>
 
-      <section class="content-scroll" id="editor-view" hidden>
-        <div class="editor-card">
-          <div class="editor-row">
-            <label for="edit-title-input" class="field-label">Chapter Title</label>
-            <input id="edit-title-input" class="input" type="text" placeholder="Chapter title" />
-          </div>
-          <div class="editor-row">
-            <label for="edit-content-input" class="field-label">Markdown Content</label>
-            <textarea id="edit-content-input" class="textarea editor-textarea" rows="18" placeholder="Write or paste Markdown notes..."></textarea>
-          </div>
-          <div class="editor-actions">
-            <button class="btn btn-primary" id="save-edit-btn" type="button">Save Chapter</button>
-            <button class="btn btn-secondary" id="cancel-edit-btn" type="button">Cancel</button>
-          </div>
-        </div>
-      </section>
-
-      <section class="content-scroll" id="pr-view" hidden>
-        <div class="pr-card">
-          <div class="pr-card-head">
+          <div id="pending-pr-banner" class="pr-banner" hidden>
             <div>
-              <div class="pr-status-row">
-                <span id="pr-status-badge" class="badge">pending</span>
-                <span id="pr-diff-stats" class="diff-stats"></span>
-                <span id="pr-timestamp" class="muted small"></span>
+              <strong>AI Edit Waiting for Approval:</strong>
+              <span id="pending-pr-banner-text"></span>
+            </div>
+            <button class="btn btn-amber" id="review-pending-btn" type="button">Review Diff</button>
+          </div>
+
+          <section class="content-scroll" id="dashboard-view" hidden>
+            <div class="ws-container" id="dashboard-content"></div>
+          </section>
+
+          <section class="content-scroll" id="progress-view" hidden>
+            <div class="ws-container" id="progress-content"></div>
+          </section>
+
+          <section class="content-scroll" id="archive-view" hidden>
+            <div class="ws-container" id="archive-content"></div>
+          </section>
+
+          <section class="content-scroll" id="trash-view" hidden>
+            <div class="ws-container" id="trash-content"></div>
+          </section>
+
+          <section class="content-scroll" id="prs-view" hidden>
+            <div class="ws-container" id="prs-content"></div>
+          </section>
+
+          <section class="content-scroll" id="learn-view" hidden>
+            <div class="ws-container" id="learn-content"></div>
+          </section>
+
+          <section class="content-scroll" id="practice-view" hidden>
+            <div class="ws-container" id="practice-content"></div>
+          </section>
+
+          <section class="content-scroll" id="flashcards-view" hidden>
+            <div class="ws-container" id="flashcards-content"></div>
+          </section>
+
+          <section class="content-scroll" id="revise-view" hidden>
+            <div class="ws-container" id="revise-content"></div>
+          </section>
+
+          <section class="content-scroll" id="reader-view">
+            <article class="chapter-article">
+              <div class="chapter-header-top">
+                <span class="chapter-title-icon" id="reader-source-icon" aria-hidden="true" hidden></span>
+                <div style="min-width:0;flex:1">
+                  <h1 class="chapter-heading" id="chapter-heading"></h1>
+                  <div class="chapter-meta-row">
+                    <div class="chapter-meta" id="chapter-meta"></div>
+                    <div class="meta-badges">
+                      <span class="badge badge-offline" id="reader-source-badge" hidden></span>
+                      <span class="badge badge-offline" id="reader-files-badge" hidden>No files</span>
+                      <span class="badge badge-offline" id="detected-lang-badge" hidden></span>
+                      <span class="badge badge-prism" id="prism-triage-badge" hidden></span>
+                      <button class="btn btn-ghost btn-sm" id="prism-triage-btn" type="button" title="Instant difficulty &amp; study-mode triage via Sarvam Prism">Prism Triage</button>
+                    </div>
+                  </div>
+                </div>
               </div>
-              <h2 id="pr-summary" class="pr-title"></h2>
-              <p id="pr-rationale" class="muted"></p>
+              <div class="bilingual-bar" id="bilingual-bar" hidden>
+                <div class="bilingual-modes" role="group" aria-label="Reading view mode">
+                  <button class="mode-btn active" data-reader-mode="original" type="button">Original</button>
+                  <button class="mode-btn" data-reader-mode="translated" type="button">Translation</button>
+                  <button class="mode-btn" data-reader-mode="split" type="button">Split</button>
+                </div>
+                <div class="bilingual-controls">
+                  <select id="bilingual-target-select" class="select select-sm bilingual-target-select" aria-label="Target translation language"></select>
+                  <select id="translate-style-select" class="select select-sm" aria-label="Translation style">
+                    <option value="formal">Formal (Textbook)</option>
+                    <option value="colloquial">Spoken (Natural)</option>
+                    <option value="code-mixed">Code-Mixed (Hinglish)</option>
+                  </select>
+                  <button class="btn btn-secondary btn-sm" id="translate-view-btn" type="button">Translate</button>
+                  <button class="btn btn-ghost btn-sm" id="translate-studio-btn" type="button" title="Compare, edit, copy, export, or save translation as a separate chapter">Studio</button>
+                </div>
+              </div>
+              <nav class="chapter-toc" id="chapter-toc" aria-label="On this page" hidden></nav>
+              <div class="prose" id="chapter-body"></div>
+              <div id="reader-attachments-slot" class="attachments-slot"></div>
+            </article>
+          </section>
+
+          <section class="content-scroll" id="editor-view" hidden>
+            <div class="editor-card">
+              <div class="editor-header-meta">
+                <span class="chapter-title-icon" id="editor-source-icon" aria-hidden="true"></span>
+                <span class="badge badge-offline" id="editor-files-badge">No files</span>
+                <span class="muted tiny" id="editor-collection-label"></span>
+                <span class="badge badge-approved" id="editor-saved-badge" style="margin-left:auto">Editing</span>
+              </div>
+              <div class="editor-row">
+                <label for="edit-title-input" class="field-label">Chapter Title</label>
+                <input id="edit-title-input" class="input" type="text" placeholder="Chapter title" />
+              </div>
+              <div class="editor-row">
+                <label for="edit-content-input" class="field-label">Markdown Content</label>
+                <textarea id="edit-content-input" class="textarea editor-textarea" rows="16" placeholder="Write or paste Markdown notes..."></textarea>
+              </div>
+              <div class="editor-actions">
+                <button class="btn btn-primary" id="save-edit-btn" type="button">Save Chapter</button>
+                <button class="btn btn-secondary" id="editor-translate-btn" type="button" title="Translate this chapter draft into any Sarvam-supported language">Translate</button>
+                <button class="btn btn-secondary" id="cancel-edit-btn" type="button">Cancel</button>
+                <span class="muted tiny editor-word-stats" id="editor-word-stats"></span>
+              </div>
+              <div id="editor-attachments-slot" class="attachments-slot"></div>
             </div>
-            <button class="btn btn-ghost" id="close-pr-view-btn" type="button">Back to Chapter</button>
-          </div>
+          </section>
 
-          <div id="pr-stale-warning" class="stale-warning" hidden>
-            This chapter changed after this proposal was created (SHA-256 mismatch). Review carefully before approving.
-          </div>
+          <section class="content-scroll" id="pr-view" hidden>
+            <div class="pr-card">
+              <div class="pr-card-head">
+                <div>
+                  <div class="pr-status-row">
+                    <span id="pr-status-badge" class="badge">pending</span>
+                    <span id="pr-diff-stats" class="diff-stats"></span>
+                    <span id="pr-timestamp" class="muted small"></span>
+                  </div>
+                  <h2 id="pr-summary" class="pr-title"></h2>
+                  <p id="pr-rationale" class="muted"></p>
+                </div>
+                <button class="btn btn-ghost" id="close-pr-view-btn" type="button">Back to Chapter</button>
+              </div>
 
-          <div id="pr-draft-editor" class="editor-row" hidden>
-            <label for="pr-draft-textarea" class="field-label">Edit Proposed Draft Before Merging</label>
-            <textarea id="pr-draft-textarea" class="textarea editor-textarea" rows="12"></textarea>
-            <div class="editor-actions" style="margin-top:8px">
-              <button class="btn btn-secondary btn-sm" id="save-draft-btn" type="button">Update Diff</button>
-              <button class="btn btn-ghost btn-sm" id="cancel-draft-btn" type="button">Cancel</button>
+              <div id="pr-stale-warning" class="stale-warning" hidden>
+                This chapter changed after this proposal was created (SHA-256 mismatch). Review carefully before approving.
+              </div>
+
+              <div id="pr-draft-editor" class="editor-row" hidden>
+                <label for="pr-draft-textarea" class="field-label">Edit Proposed Draft Before Merging</label>
+                <textarea id="pr-draft-textarea" class="textarea editor-textarea" rows="12"></textarea>
+                <div class="editor-actions" style="margin-top:8px">
+                  <button class="btn btn-secondary btn-sm" id="save-draft-btn" type="button">Update Diff</button>
+                  <button class="btn btn-ghost btn-sm" id="cancel-draft-btn" type="button">Cancel</button>
+                </div>
+              </div>
+
+              <div class="diff-table-wrap">
+                <table class="diff-table" id="diff-table"></table>
+              </div>
+
+              <div class="pr-card-actions" id="pr-card-actions">
+                <button class="btn btn-approve" id="approve-pr-btn" type="button">Approve &amp; Merge</button>
+                <button class="btn btn-secondary" id="prism-pr-btn" type="button">Prism Check</button>
+                <button class="btn btn-secondary" id="edit-draft-btn" type="button">Edit Draft</button>
+                <button class="btn btn-reject" id="reject-pr-btn" type="button">Reject Proposal</button>
+              </div>
+              <div id="prism-pr-output" class="explain-output" hidden></div>
+
+              <div class="pr-card-actions" id="pr-revert-actions" hidden>
+                <button class="btn btn-secondary" id="revert-pr-btn" type="button">Revert Merge</button>
+              </div>
             </div>
-          </div>
-
-          <div class="diff-table-wrap">
-            <table class="diff-table" id="diff-table"></table>
-          </div>
-
-          <div class="pr-card-actions" id="pr-card-actions">
-            <button class="btn btn-approve" id="approve-pr-btn" type="button">Approve &amp; Merge</button>
-            <button class="btn btn-secondary" id="prism-pr-btn" type="button">Prism Check</button>
-            <button class="btn btn-secondary" id="edit-draft-btn" type="button">Edit Draft</button>
-            <button class="btn btn-reject" id="reject-pr-btn" type="button">Reject Proposal</button>
-          </div>
-          <div id="prism-pr-output" class="explain-output" hidden></div>
-
-          <div class="pr-card-actions" id="pr-revert-actions" hidden>
-            <button class="btn btn-secondary" id="revert-pr-btn" type="button">Revert Merge</button>
-          </div>
+          </section>
         </div>
-      </section>
+      </div>
     </main>
 
     <aside class="study-panel">
@@ -259,11 +413,18 @@
 
         <div class="panel-card">
           <div class="panel-card-head">
-            <h3>Translate Chapter (PR)</h3>
-            <span class="badge badge-online">Translate</span>
+            <h3>Translate Chapter</h3>
+            <span class="badge badge-online">23 langs</span>
           </div>
-          <p class="muted tiny">Uses <code>sarvam-translate:v1</code> into your selected language as a reviewable diff.</p>
-          <button class="btn btn-secondary btn-block" id="translate-pr-btn" type="button">Translate Chapter as PR</button>
+          <div class="ai-translate-grid">
+            <select id="ai-translate-source-select" class="select select-sm" aria-label="Source translation language"></select>
+            <select id="ai-translate-target-select" class="select select-sm" aria-label="Target translation language"></select>
+          </div>
+          <p class="muted tiny" id="ai-translate-model-hint">Uses <code>sarvam-translate:v1</code> (formal, 23 languages) or <code>mayura:v1</code> (11 languages).</p>
+          <div class="ai-translate-actions">
+            <button class="btn btn-primary btn-sm" id="ai-translate-studio-btn" type="button">Translate Chapter</button>
+            <button class="btn btn-secondary btn-sm" id="translate-pr-btn" type="button">Translate as PR</button>
+          </div>
         </div>
 
         <div class="panel-card">
@@ -394,6 +555,7 @@
           <div class="voice-row">
             <button class="btn btn-secondary btn-sm" id="dictate-note-btn" type="button" title="Clean dictation with active chapter vocabulary (Sarvam Dictate)">Dictate (Clean)</button>
             <button class="btn btn-secondary btn-sm" id="record-voice-btn" type="button" title="Requires internet (Sarvam Saaras STT)">Voice (STT)</button>
+            <button class="btn btn-ghost btn-sm" id="translate-note-draft-btn" type="button" title="Translate note draft">Translate</button>
             <button class="btn btn-ghost btn-sm" id="upload-audio-btn" type="button" title="Transcribe audio file">Audio</button>
             <input id="audio-input" type="file" accept="audio/*" hidden />
           </div>
@@ -447,7 +609,7 @@
         <div class="brand-mark" aria-hidden="true">R</div>
         <div>
           <div class="brand-name" id="auth-heading">Sign in to Recall</div>
-          <div class="brand-sub" id="auth-subheading">Your private study workspace &amp; encrypted Sarvam API key</div>
+          <div class="brand-sub" id="auth-subheading">Your private study workspace powered by Sarvam AI</div>
         </div>
       </div>
       <div id="auth-mode-tabs" class="auth-mode-tabs" hidden>
@@ -471,31 +633,10 @@
     <div class="auth-card settings-card">
       <div class="saved-item-row">
         <div>
-          <div class="brand-name">Account &amp; BYOK Settings</div>
+          <div class="brand-name">Account Settings</div>
           <div class="brand-sub" id="settings-user-label">Signed in</div>
         </div>
         <button class="icon-btn" id="settings-close-btn" type="button" aria-label="Close settings">×</button>
-      </div>
-
-      <div class="studio-sub">
-        <strong class="small">Personal Sarvam API Key (AES-256-GCM Encrypted)</strong>
-        <div class="muted tiny" id="settings-key-status">Not configured — AI features require your own key.</div>
-        <input id="settings-api-key-input" class="input" type="password" autocomplete="off" placeholder="Paste your sk_... Sarvam API key" />
-        <div class="voice-row">
-          <button class="btn btn-primary btn-sm" id="settings-save-key-btn" type="button">Save Key</button>
-          <button class="btn btn-secondary btn-sm" id="settings-test-key-btn" type="button">Test Key</button>
-          <button class="btn btn-ghost btn-sm danger-text" id="settings-delete-key-btn" type="button">Delete</button>
-        </div>
-      </div>
-
-      <div class="studio-sub">
-        <strong class="small">MCP / API Tokens (Per-User)</strong>
-        <div class="inline-controls">
-          <input id="settings-token-label" class="input" type="text" placeholder="Token label (e.g. Cursor laptop)" />
-          <button class="btn btn-secondary btn-sm" id="settings-create-token-btn" type="button">Create</button>
-        </div>
-        <div id="settings-token-created" class="auth-note" hidden></div>
-        <div id="settings-token-list" class="saved-list"></div>
       </div>
 
       <div class="studio-sub">
@@ -506,14 +647,203 @@
         </div>
       </div>
 
+      <details class="studio-sub settings-advanced">
+        <summary class="small" style="cursor:pointer;font-weight:600">Connect External AI Apps (Optional MCP)</summary>
+        <p class="muted tiny" style="margin:6px 0">No Sarvam API key needed — Recall's AI is already configured. Only create a token here if you want to connect Cursor, Claude Desktop, or another MCP client to your notes.</p>
+        <div class="inline-controls">
+          <input id="settings-token-label" class="input" type="text" placeholder="Token label (e.g. Cursor laptop)" />
+          <button class="btn btn-secondary btn-sm" id="settings-create-token-btn" type="button">Create</button>
+        </div>
+        <div id="settings-token-created" class="auth-note" hidden></div>
+        <div id="settings-token-list" class="saved-list" style="margin-top:6px"></div>
+      </details>
+
       <div id="settings-feedback" class="auth-error" hidden></div>
     </div>
   </div>
+
+  <div id="confirm-overlay" class="auth-overlay confirm-overlay" hidden>
+    <div class="auth-card confirm-card" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+      <div class="saved-item-row">
+        <div class="brand-name" id="confirm-title">Are you sure?</div>
+        <button class="icon-btn" id="confirm-close-btn" type="button" aria-label="Close dialog">×</button>
+      </div>
+      <div class="muted confirm-message" id="confirm-message"></div>
+      <div class="confirm-actions">
+        <button class="btn btn-secondary btn-sm" id="confirm-cancel-btn" type="button">Cancel</button>
+        <button class="btn btn-primary btn-sm" id="confirm-ok-btn" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="extract-overlay" class="auth-overlay" hidden>
+    <form id="extract-form" class="auth-card extract-card" role="dialog" aria-modal="true" aria-labelledby="extract-title">
+      <div class="saved-item-row">
+        <div>
+          <div class="brand-name" id="extract-title">Extract Image / PDF</div>
+          <div class="brand-sub">Vision Markdown (<code>gemma4</code>) &amp; Doc AI (<code>sarvam-vision-v1</code>) → Pull Request</div>
+        </div>
+        <button class="icon-btn" id="extract-close-btn" type="button" aria-label="Close extract dialog">×</button>
+      </div>
+
+      <div>
+        <label class="field-label" for="extract-file-input">Image or PDF (PNG, JPEG, WebP, PDF · max 15 MB)</label>
+        <input id="extract-file-input" class="input" type="file" accept="image/png,image/jpeg,image/webp,application/pdf,.png,.jpg,.jpeg,.webp,.pdf" required />
+        <div id="extract-file-meta" class="muted tiny" hidden></div>
+      </div>
+
+      <div class="extract-grid">
+        <div>
+          <label class="field-label" for="extract-mode-select">Engine / Mode</label>
+          <select id="extract-mode-select" class="select select-sm" style="width:100%">
+            <option value="vision" selected>Vision Markdown (scanned PDF / photo)</option>
+            <option value="basic">Doc AI Extract — Basic (fields)</option>
+            <option value="advanced">Doc AI Extract — Advanced (cross-page)</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="extract-lang-select">Document Language</label>
+          <select id="extract-lang-select" class="select select-sm" style="width:100%"></select>
+        </div>
+      </div>
+
+      <div id="extract-vision-model-wrap">
+        <label class="field-label" for="extract-vision-model-select">Vision Model (<code>completions_v2</code>)</label>
+        <select id="extract-vision-model-select" class="select select-sm" style="width:100%">
+          <option value="gemma4" selected>gemma4 (Fast, verbatim Markdown)</option>
+          <option value="qwen38-27b">qwen38-27b (Balanced)</option>
+          <option value="glm5.3-flash">glm5.3-flash (Fast)</option>
+          <option value="deepseekv4.1-flash-1017">deepseekv4.1-flash-1017 (Detailed)</option>
+        </select>
+      </div>
+
+      <label class="muted small" style="display:flex;align-items:center;gap:6px">
+        <input id="extract-auto-orient" type="checkbox" checked />
+        Auto-orient rotated pages
+      </label>
+
+      <div>
+        <label class="field-label" for="extract-instructions-input">Custom Instructions <span class="muted">(optional, max 8,000 chars)</span></label>
+        <textarea id="extract-instructions-input" class="textarea extract-textarea" rows="3" maxlength="8000" placeholder="Leave blank for verbatim transcription (or default study-page fields in Doc AI Extract mode)."></textarea>
+      </div>
+
+      <div id="extract-schema-wrap" hidden>
+        <label class="field-label" for="extract-schema-input">Custom JSON Schema <span class="muted">(optional, Doc AI Extract only)</span></label>
+        <textarea id="extract-schema-input" class="textarea extract-textarea" rows="3" placeholder='{"type":"object","properties":{"title":{"type":"string","description":"Heading"}}}'></textarea>
+      </div>
+
+      <div id="extract-error" class="auth-error" hidden></div>
+
+      <div class="confirm-actions">
+        <button class="btn btn-secondary btn-sm" id="extract-cancel-btn" type="button">Cancel</button>
+        <button class="btn btn-primary btn-sm" id="extract-submit-btn" type="submit">Extract to PR</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="topic-edit-overlay" class="auth-overlay" hidden>
+    <form id="topic-edit-form" class="auth-card extract-card" role="dialog" aria-modal="true" aria-labelledby="topic-edit-title">
+      <div class="saved-item-row">
+        <div class="brand-name" id="topic-edit-title">Edit Topic / Question</div>
+        <button class="icon-btn" id="topic-edit-close-btn" type="button" aria-label="Close topic editor">×</button>
+      </div>
+      <div class="extract-grid">
+        <div>
+          <label class="field-label" for="topic-code-input">Code (e.g. Q1(a) or §1)</label>
+          <input id="topic-code-input" class="input" type="text" placeholder="Q1(a)" />
+        </div>
+        <div>
+          <label class="field-label" for="topic-kind-select">Type</label>
+          <select id="topic-kind-select" class="select select-sm" style="width:100%">
+            <option value="topic">Topic</option>
+            <option value="question">Exam Question</option>
+            <option value="subquestion">Subquestion</option>
+            <option value="concept">Concept</option>
+            <option value="formula">Formula</option>
+          </select>
+        </div>
+      </div>
+      <div>
+        <label class="field-label" for="topic-title-input">Title / Question Prompt</label>
+        <textarea id="topic-title-input" class="textarea" rows="2" required></textarea>
+      </div>
+      <div class="extract-grid">
+        <div>
+          <label class="field-label" for="topic-label-input">Category / Topic Label</label>
+          <input id="topic-label-input" class="input" type="text" placeholder="e.g. Central Tendency" />
+        </div>
+        <div>
+          <label class="field-label" for="topic-marks-input">Marks (optional)</label>
+          <input id="topic-marks-input" class="input" type="number" min="1" max="200" placeholder="10" />
+        </div>
+      </div>
+      <div>
+        <label class="field-label" for="topic-page-input">Source Page Reference</label>
+        <input id="topic-page-input" class="input" type="text" placeholder="Page 1" />
+      </div>
+      <div>
+        <label class="field-label" for="topic-excerpt-input">Source Excerpt</label>
+        <textarea id="topic-excerpt-input" class="textarea" rows="3" placeholder="Verbatim quote from uploaded document..."></textarea>
+      </div>
+      <div id="topic-edit-error" class="auth-error" hidden></div>
+      <div class="confirm-actions">
+        <button class="btn btn-secondary btn-sm" id="topic-edit-cancel-btn" type="button">Cancel</button>
+        <button class="btn btn-primary btn-sm" id="topic-edit-save-btn" type="submit">Save</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="math-verify-overlay" class="auth-overlay" hidden>
+    <div class="auth-card extract-card" role="dialog" aria-modal="true" aria-labelledby="math-verify-title">
+      <div class="saved-item-row">
+        <div>
+          <div class="brand-name" id="math-verify-title">Python Math &amp; Stats Verifier</div>
+          <div class="brand-sub">Deterministic verification — never trusts LLM arithmetic blindly</div>
+        </div>
+        <button class="icon-btn" id="math-verify-close-btn" type="button" aria-label="Close math verifier">×</button>
+      </div>
+      <div>
+        <label class="field-label" for="math-numbers-input">Comma-separated numbers (Mean, Median, Mode, Variance, SD, IQR)</label>
+        <textarea id="math-numbers-input" class="textarea extract-textarea" rows="2" placeholder="12, 15, 18, 20, 20, 25, 30"></textarea>
+      </div>
+      <div>
+        <label class="field-label" for="math-expr-input">Or math expression (e.g. (12+15+18)/3 or sqrt(16))</label>
+        <input id="math-expr-input" class="input" type="text" placeholder="(12 + 15 + 18) / 3" />
+      </div>
+      <div class="extract-grid">
+        <div>
+          <label class="field-label" for="math-op-select">Claimed Metric (optional check)</label>
+          <select id="math-op-select" class="select select-sm" style="width:100%">
+            <option value="">Just compute all</option>
+            <option value="mean">Mean</option>
+            <option value="median">Median</option>
+            <option value="mode">Mode</option>
+            <option value="std_dev_pop">Std Dev (pop)</option>
+            <option value="variance_pop">Variance (pop)</option>
+            <option value="sum">Sum</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="math-claimed-input">Claimed Answer to Check</label>
+          <input id="math-claimed-input" class="input" type="number" step="any" placeholder="e.g. 20" />
+        </div>
+      </div>
+      <div class="confirm-actions">
+        <button class="btn btn-primary btn-sm" id="math-verify-run-btn" type="button">Verify in Python</button>
+      </div>
+      <div id="math-verify-output" class="explain-output" hidden></div>
+    </div>
+  </div>
+
+  <div id="library-modals-root"></div>
 
   <script src="/markdown.js"></script>
   <script src="/db.js"></script>
   <script src="/sync.js"></script>
   <script src="/extensions.js"></script>
+  <script src="/learning.js"></script>
+  <script src="/library.js"></script>
+  <script src="/translate.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

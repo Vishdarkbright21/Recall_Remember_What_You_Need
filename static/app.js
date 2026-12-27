@@ -30,13 +30,20 @@
       theme: "light",
       language: "en-IN",
       activeChapterId: null,
+      activeCollectionId: null,
+      collectionPanelHidden: false,
       collapsedSections: {},
       readerMode: "original",
-      translateStyle: "code-mixed",
+      translateStyle: "formal",
+      translateTargetLanguage: "hi-IN",
+      translateSourceLanguage: "auto",
+      translateNumerals: "international",
       speaker: "ritu_hi_edtech",
       pace: "1.0",
       model: "sarvam-105b",
-      dictId: ""
+      dictId: "",
+      leftCollapsed: false,
+      rightCollapsed: false
     };
     try {
       const parsed = JSON.parse(localStorage.getItem(prefsStorageKey(userId)) || "{}");
@@ -50,7 +57,12 @@
 
   let prefs = loadPrefs();
   let book = {
+    defaultCollectionId: "my-library",
+    collections: [],
     sections: [],
+    archivedChapters: [],
+    trashedChapters: [],
+    libraryFileCount: 0,
     proposals: [],
     notes: [],
     pomodoro: { settings: { focusMin: 25, shortBreakMin: 5, longBreakMin: 15, soundEnabled: true }, sessions: [] },
@@ -86,7 +98,7 @@
   let recallRecorder = null;
   let recallChunks = [];
   let searchQuery = "";
-  let activeView = "reader";
+  let activeView = "dashboard";
   let activePrId = null;
   let activeQuizId = null;
   let quizAnswers = {};
@@ -139,7 +151,21 @@
     if (el("translit-input")) el("translit-input").value = "";
     if (el("pr-instruction-input")) el("pr-instruction-input").value = "";
     if (window.RecallExtensions?.reset) window.RecallExtensions.reset();
-    book = { sections: [], proposals: [], notes: [], pomodoro: { settings: { focusMin: 25, shortBreakMin: 5, longBreakMin: 15, soundEnabled: true }, sessions: [] }, quizzes: [] };
+    if (window.RecallLearning?.reset) window.RecallLearning.reset();
+    if (window.RecallLibrary?.reset) window.RecallLibrary.reset();
+    if (window.RecallTranslate?.closeStudio) window.RecallTranslate.closeStudio();
+    book = {
+      defaultCollectionId: "my-library",
+      collections: [],
+      sections: [],
+      archivedChapters: [],
+      trashedChapters: [],
+      libraryFileCount: 0,
+      proposals: [],
+      notes: [],
+      pomodoro: { settings: { focusMin: 25, shortBreakMin: 5, longBreakMin: 15, soundEnabled: true }, sessions: [] },
+      quizzes: []
+    };
   }
 
   function saveCache() {
@@ -153,6 +179,46 @@
   const escapeHtml = md.escapeHtml;
   const renderMarkdownWithToc = md.renderMarkdownWithToc;
   const highlightText = md.highlightText;
+
+  function confirmDialog({ title = "Are you sure?", message = "", confirmText = "Confirm", cancelText = "Cancel", danger = false } = {}) {
+    const overlay = el("confirm-overlay");
+    if (!overlay) return Promise.resolve(window.confirm(message || title));
+    el("confirm-title").textContent = title;
+    el("confirm-message").textContent = message;
+    const okBtn = el("confirm-ok-btn");
+    const cancelBtn = el("confirm-cancel-btn");
+    const closeBtn = el("confirm-close-btn");
+    okBtn.textContent = confirmText;
+    cancelBtn.textContent = cancelText;
+    okBtn.className = danger ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
+    overlay.hidden = false;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (result) => {
+        if (settled) return;
+        settled = true;
+        overlay.hidden = true;
+        document.removeEventListener("keydown", onKey);
+        overlay.onclick = null;
+        okBtn.onclick = null;
+        cancelBtn.onclick = null;
+        closeBtn.onclick = null;
+        resolve(result);
+      };
+      const onKey = (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          done(false);
+        }
+      };
+      document.addEventListener("keydown", onKey);
+      overlay.onclick = (e) => { if (e.target === overlay) done(false); };
+      okBtn.onclick = () => done(true);
+      cancelBtn.onclick = () => done(false);
+      closeBtn.onclick = () => done(false);
+      setTimeout(() => (danger ? cancelBtn : okBtn).focus(), 0);
+    });
+  }
 
   function showToast(message, kind = "") {
     const node = el("toast");
@@ -196,6 +262,9 @@
   }
 
   function allChapters() {
+    if (Array.isArray(book.collections) && book.collections.length) {
+      return book.collections.flatMap((col) => col.chapters || []);
+    }
     return (book.sections || []).flatMap((sec) => sec.chapters || []);
   }
 
@@ -218,9 +287,10 @@
   function populateLanguages() {
     const select = el("language-select");
     select.innerHTML = languages.map((l) => `<option value="${escapeHtml(l.code)}">${escapeHtml(l.label)}</option>`).join("");
-    select.value = prefs.language;
-    el("translate-style-select").value = prefs.translateStyle || "code-mixed";
+    select.value = languages.some((l) => l.code === prefs.language) ? prefs.language : (languages[0]?.code || "en-IN");
+    if (el("translate-style-select")) el("translate-style-select").value = prefs.translateStyle || "formal";
     el("pace-select").value = prefs.pace || "1.0";
+    if (window.RecallTranslate?.syncQuickSelectors) window.RecallTranslate.syncQuickSelectors();
     populateVoices(true);
   }
 
@@ -245,9 +315,15 @@
     }
   }
 
-  function translationKey(ch) {
+  function effectiveTranslateTarget() {
+    return prefs.translateTargetLanguage || (prefs.language && prefs.language !== "en-IN" ? prefs.language : "hi-IN");
+  }
+
+  function translationKey(ch, targetLang = null, style = null) {
     if (!ch) return "";
-    return `tr::${ch.id}::${ch.base_sha256 || ""}::${prefs.language}::${prefs.translateStyle || "code-mixed"}`;
+    const tgt = targetLang || effectiveTranslateTarget();
+    const st = style || prefs.translateStyle || "formal";
+    return `tr::${ch.id}::${ch.base_sha256 || ""}::${tgt}::${st}`;
   }
 
   function explanationKey(ch) {
@@ -316,7 +392,7 @@
 
   function handleApiCodeError(data, status) {
     if (status === 400 && data?.code === "missing_api_key" && multiUserMode) {
-      openSettingsModal("Add your Sarvam API key below to use AI features.");
+      showToast(data.error || "SARVAM_API_KEY is missing in .env on the server.", "error");
     }
   }
 
@@ -371,12 +447,6 @@
   async function refreshSettingsModal() {
     if (!multiUserMode) return;
     el("settings-user-label").textContent = currentUser ? `${currentUser.displayName || currentUser.email} · ${currentUser.email}` : "Signed in";
-    try {
-      const meta = await apiGet("/api/settings/api-key");
-      el("settings-key-status").textContent = meta.configured
-        ? `Saved (encrypted): ${meta.masked}`
-        : "Not configured — add your own Sarvam API key to use AI features.";
-    } catch {}
     try {
       const tokRes = await apiGet("/api/settings/tokens");
       const list = el("settings-token-list");
@@ -447,6 +517,9 @@
         languages = data.languages;
         populateLanguages();
       }
+      if (data.translate_capabilities && window.RecallTranslate?.setCapabilities) {
+        window.RecallTranslate.setCapabilities(data.translate_capabilities);
+      }
       if (Array.isArray(data.voices) && data.voices.length > 0) {
         voices = data.voices;
         populateVoices(true);
@@ -461,15 +534,17 @@
         if (el("ai-caps-tag")) el("ai-caps-tag").hidden = false;
         if (el("no-key-tag")) el("no-key-tag").hidden = true;
         pill.className = "status-pill online";
-        label.textContent = multiUserMode ? "Online · Personal key ready" : "Online · Sarvam AI + MCP ready";
+        label.textContent = multiUserMode
+          ? (data.api_key_source === "personal" ? "Online · Personal key ready" : "Online · Sarvam AI ready")
+          : "Online · Sarvam AI + MCP ready";
       } else {
         if (el("ai-caps-tag")) el("ai-caps-tag").hidden = true;
         if (el("no-key-tag")) {
           el("no-key-tag").hidden = false;
-          el("no-key-tag").textContent = multiUserMode ? "AI inactive · Add key in Settings" : "AI inactive · Missing .env key";
+          el("no-key-tag").textContent = "AI inactive · Missing .env key";
         }
         pill.className = "status-pill offline";
-        label.textContent = multiUserMode ? "Add Sarvam key in Settings" : "API key missing in .env";
+        label.textContent = "API key missing in .env";
       }
     } catch {
       pill.className = "status-pill offline";
@@ -518,109 +593,114 @@
     return syncInFlight;
   }
 
+  let readerScrollTop = 0;
+
+  function applyPanelLayout() {
+    const shell = document.querySelector(".app-shell");
+    if (!shell) return;
+    const leftClosed = Boolean(prefs.leftCollapsed);
+    const rightClosed = Boolean(prefs.rightCollapsed);
+    shell.classList.toggle("left-collapsed", leftClosed);
+    shell.classList.toggle("right-collapsed", rightClosed);
+    const leftBtn = el("toggle-left-sidebar-btn");
+    const rightBtn = el("toggle-right-panel-btn");
+    if (leftBtn) {
+      leftBtn.setAttribute("aria-pressed", String(leftClosed));
+      leftBtn.title = leftClosed ? "Show left sidebar (Ctrl+B)" : "Collapse left sidebar (Ctrl+B)";
+    }
+    if (rightBtn) {
+      rightBtn.setAttribute("aria-pressed", String(rightClosed));
+      rightBtn.title = rightClosed ? "Show AI panel (Ctrl+J)" : "Collapse AI panel (Ctrl+J)";
+    }
+  }
+
+  function updateTopbar() {
+    const prefixEl = el("breadcrumb-prefix");
+    const colEl = el("breadcrumb-collection");
+    const colSep = el("breadcrumb-collection-sep");
+    const titleEl = el("topbar-title");
+    const chActions = el("topbar-chapter-actions");
+    if (!titleEl) return;
+    const ch = activeChapterMeta();
+    const colName = ch?.collectionTitle || window.RecallLibrary?.activeCollection?.()?.title || "";
+    const viewMeta = {
+      dashboard: { prefix: "Recall", col: "", title: "Home", showChapterActions: false },
+      library: { prefix: "Library", col: colName, title: ch ? ch.title : "Chapters", showChapterActions: Boolean(ch) },
+      reader: { prefix: "Library", col: colName, title: ch ? ch.title : "Empty Workspace", showChapterActions: Boolean(ch) },
+      learn: { prefix: "Learn", col: colName, title: ch ? ch.title : "Select a chapter", showChapterActions: Boolean(ch) },
+      practice: { prefix: "Quizzes", col: "", title: ch ? ch.title : "Mock Exams & Quizzes", showChapterActions: false },
+      flashcards: { prefix: "Flashcards", col: "", title: ch ? ch.title : "All Chapters", showChapterActions: false },
+      revise: { prefix: "Revision", col: "", title: ch ? ch.title : "Select a chapter", showChapterActions: false },
+      progress: { prefix: "Recall", col: "", title: "Progress", showChapterActions: false },
+      archive: { prefix: "Library", col: "", title: "Archive", showChapterActions: false },
+      trash: { prefix: "Library", col: "", title: "Trash", showChapterActions: false },
+      prs: { prefix: "Library", col: "", title: "Pull Requests", showChapterActions: false },
+      editor: { prefix: "Editing", col: colName, title: ch ? ch.title : "Chapter", showChapterActions: Boolean(ch) },
+      pr: { prefix: "Pull Request", col: "", title: "Review Diff", showChapterActions: false }
+    };
+    const meta = viewMeta[activeView] || viewMeta.dashboard;
+    if (prefixEl) prefixEl.textContent = meta.prefix;
+    if (colEl && colSep) {
+      const showCol = Boolean(meta.col);
+      colEl.hidden = !showCol;
+      colSep.hidden = !showCol;
+      colEl.textContent = meta.col;
+    }
+    titleEl.textContent = meta.title;
+    if (chActions) chActions.hidden = !meta.showChapterActions;
+  }
+
   function setView(view) {
-    activeView = view;
-    el("reader-view").hidden = view !== "reader";
-    el("editor-view").hidden = view !== "editor";
-    el("pr-view").hidden = view !== "pr";
-    el("edit-toggle-btn").textContent = view === "editor" ? "Reading" : "Edit";
+    if (activeView === "reader" && view !== "reader") {
+      readerScrollTop = el("reader-view")?.scrollTop || 0;
+    }
+    const normalized = view === "library" ? "reader" : view;
+    activeView = normalized;
+    ["dashboard", "progress", "archive", "trash", "prs", "learn", "practice", "flashcards", "revise", "reader", "editor", "pr"].forEach((name) => {
+      const node = el(`${name}-view`);
+      if (node) node.hidden = normalized !== name;
+    });
+    const modeNav = el("mode-nav");
+    if (modeNav) {
+      modeNav.hidden = ["progress", "archive", "trash", "prs", "pr"].includes(normalized);
+    }
+    document.querySelectorAll("[data-workspace-view]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.workspaceView === normalized);
+    });
+    el("edit-toggle-btn").textContent = normalized === "editor" ? "Reading" : "Edit";
+    updateTopbar();
+    if (window.RecallLibrary) {
+      window.RecallLibrary.updateSidebarNavActive();
+      window.RecallLibrary.renderCollectionPanel();
+      if (normalized === "reader" || normalized === "editor") {
+        window.RecallLibrary.renderChapterAttachments(activeChapterFull());
+      } else if (normalized === "archive") {
+        window.RecallLibrary.renderArchiveView();
+      } else if (normalized === "trash") {
+        window.RecallLibrary.renderTrashView();
+      } else if (normalized === "prs") {
+        window.RecallLibrary.renderPrsView();
+      }
+    }
+    if (normalized === "reader" && el("reader-view")) {
+      requestAnimationFrame(() => { el("reader-view").scrollTop = readerScrollTop; });
+    }
   }
 
   function renderSidebar() {
-    const q = searchQuery.trim().toLowerCase();
-    const totalChapters = allChapters().length;
-    let visibleChapters = 0;
-
-    const list = el("chapter-list");
-    list.innerHTML = "";
-    const sections = book.sections || [];
-    if (sections.length === 0) {
-      list.innerHTML = `<div class="muted small">No chapters yet. Upload a PDF, click + New Chapter, or add via MCP.</div>`;
-    } else {
-      for (const sec of sections) {
-        const chapters = q
-          ? (sec.chapters || []).filter((c) => c.title.toLowerCase().includes(q) || sec.title.toLowerCase().includes(q))
-          : (sec.chapters || []);
-        if (q && chapters.length === 0) continue;
-        visibleChapters += chapters.length;
-
-        const group = document.createElement("div");
-        group.className = "section-group";
-        const collapsed = !q && Boolean(prefs.collapsedSections[sec.id]);
-        const toggle = document.createElement("button");
-        toggle.type = "button";
-        toggle.className = "section-toggle";
-        toggle.innerHTML = `<span>${escapeHtml(sec.title)}</span><span>${collapsed ? "▸" : "▾"}</span>`;
-        toggle.onclick = () => {
-          prefs.collapsedSections[sec.id] = !collapsed;
-          savePrefs();
-          renderSidebar();
-        };
-        group.appendChild(toggle);
-
-        if (!collapsed) {
-          for (const ch of chapters) {
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = `chapter-item ${ch.id === prefs.activeChapterId ? "active" : ""}`;
-            btn.innerHTML = `
-              <div class="chapter-item-top">
-                <span class="chapter-item-title">${escapeHtml(ch.title)}</span>
-                ${ch.pendingPrCount > 0 ? `<span class="badge badge-amber">${ch.pendingPrCount} PR</span>` : ""}
-              </div>
-              <div class="chapter-item-meta">${escapeHtml(ch.sourcePages || "Markdown")} · ${ch.readMinutes || 1} min</div>
-            `;
-            btn.onclick = async () => {
-              prefs.activeChapterId = ch.id;
-              savePrefs();
-              await loadChapter(ch.id);
-              setView("reader");
-              el("sidebar").classList.remove("open");
-              renderAll();
-            };
-            group.appendChild(btn);
-          }
-        }
-        list.appendChild(group);
-      }
-    }
-    el("chapter-count").textContent = q ? `${visibleChapters} / ${totalChapters}` : String(totalChapters);
-
     const proposals = book.proposals || [];
     const totalPending = proposals.filter((p) => p.status === "pending").length;
-    el("pr-pending-count").textContent = String(totalPending);
-    const prList = el("pr-list");
-    prList.innerHTML = "";
-    if (proposals.length === 0) {
-      prList.innerHTML = `<div class="muted small">No Pull Requests yet.</div>`;
-    } else {
-      for (const pr of proposals.slice(0, 12)) {
-        const badgeClass = pr.status === "approved" ? "badge-approved" : (pr.status === "rejected" || pr.status === "reverted") ? "badge-rejected" : "badge-amber";
-        const item = document.createElement("button");
-        item.type = "button";
-        item.className = "pr-item";
-        item.innerHTML = `
-          <div class="chapter-item-top">
-            <span class="chapter-item-title">${escapeHtml(pr.summary)}</span>
-            <span class="badge ${badgeClass}">${escapeHtml(pr.status)}</span>
-          </div>
-          <div class="chapter-item-meta">+${pr.diff?.additions || 0} / -${pr.diff?.deletions || 0} · ${escapeHtml(pr.source || "pr")}</div>
-        `;
-        item.onclick = async () => {
-          activePrId = pr.id;
-          setView("pr");
-          el("sidebar").classList.remove("open");
-          await renderPrView();
-        };
-        prList.appendChild(item);
-      }
+    if (el("pr-pending-count")) el("pr-pending-count").textContent = String(totalPending);
+    if (window.RecallLibrary) {
+      window.RecallLibrary.renderSidebarCollections();
+      window.RecallLibrary.updateSidebarNavActive();
     }
   }
 
   function renderReader() {
     const ch = activeChapterFull();
     if (!ch) {
-      el("topbar-title").textContent = "Empty Workspace";
+      updateTopbar();
       el("chapter-meta").textContent = "Shared disk store: chapters/ · reviews/ · notes/ · quizzes/";
       el("detected-lang-badge").hidden = true;
       el("chapter-heading").textContent = "Your Recall book is ready";
@@ -631,9 +711,9 @@
       el("explain-output").hidden = true;
       el("chapter-body").innerHTML = `
         <div class="empty-state-card">
-          <p><strong>No content preloaded</strong> — add your own study material via PDF, Markdown, or MCP:</p>
+          <p><strong>No content preloaded</strong> — add your own study material via PDF, image, Markdown, or MCP:</p>
           <div class="empty-actions">
-            <button class="btn btn-primary" id="empty-upload-btn" type="button">Upload PDF</button>
+            <button class="btn btn-primary" id="empty-upload-btn" type="button">Upload PDF / Image</button>
             <button class="btn btn-secondary" id="empty-new-btn" type="button">+ New Chapter</button>
           </div>
           <p class="muted small" style="margin-top:8px">Connect any MCP client to <code>mcp_server.py</code> (${escapeHtml((el("mcp-count")?.textContent || "29 MCP").replace(/MCP$/i, "tools"))} for reading, proposal-only edits, PDF import, and Sarvam AI):</p>
@@ -647,13 +727,14 @@
 }</code></pre>
         </div>
       `;
-      el("empty-upload-btn").onclick = () => el("pdf-input").click();
-      el("empty-new-btn").onclick = () => el("new-chapter-btn").click();
+      el("empty-upload-btn").onclick = () => window.RecallLibrary ? window.RecallLibrary.openImportFirstModal() : el("pdf-input").click();
+      el("empty-new-btn").onclick = () => window.RecallLibrary ? window.RecallLibrary.openNewChapterModal() : el("new-chapter-btn").click();
+      if (window.RecallLibrary) window.RecallLibrary.renderChapterAttachments(null);
       return;
     }
 
-    el("topbar-title").textContent = ch.title;
-    el("chapter-meta").textContent = `${ch.sectionTitle || "General"} · ${ch.sourcePages || "Markdown"} · ${ch.wordCount || 0} words · ${ch.readMinutes || 1} min read`;
+    updateTopbar();
+    el("chapter-meta").textContent = `${ch.collectionTitle || ch.sectionTitle || "My Library"} · ${ch.sourcePages || "Markdown"} · ${ch.wordCount || 0} words · ${ch.readMinutes || 1} min read`;
     el("chapter-heading").textContent = ch.title;
 
     const langBadge = el("detected-lang-badge");
@@ -671,23 +752,33 @@
     article?.classList.toggle("wide-split", mode === "split");
 
     const { html: origHtml, toc } = renderMarkdownWithToc(ch.content);
-    const langLabel = languages.find((l) => l.code === prefs.language)?.label || prefs.language;
+    const tgtCode = effectiveTranslateTarget();
+    const tgtMeta = window.RecallTranslate?.findLang ? window.RecallTranslate.findLang(tgtCode) : null;
+    const langLabel = tgtMeta?.label || languages.find((l) => l.code === tgtCode)?.label || tgtCode;
+    const rtlAttr = tgtMeta?.rtl ? ` dir="rtl"` : "";
 
     if (mode === "original") {
       el("chapter-body").innerHTML = origHtml;
     } else if (mode === "translated") {
       if (cachedTr) {
-        el("chapter-body").innerHTML = `<div class="muted tiny" style="margin-bottom:10px">Cached translation: ${escapeHtml(cachedTr.languageLabel)} · ${escapeHtml(cachedTr.styleLabel || "")} (${escapeHtml(cachedTr.model || "")})</div>${renderMarkdownWithToc(cachedTr.text).html}`;
+        el("chapter-body").innerHTML = `<div class="muted tiny" style="margin-bottom:10px">Cached translation: ${escapeHtml(cachedTr.languageLabel)} · ${escapeHtml(cachedTr.styleLabel || "")} (${escapeHtml(cachedTr.model || "")}) · <button class="link-btn" id="open-studio-inline-btn" type="button">Compare / Edit / Save</button></div><div${rtlAttr}>${renderMarkdownWithToc(cachedTr.text).html}</div>`;
+        if (el("open-studio-inline-btn")) {
+          el("open-studio-inline-btn").onclick = () => window.RecallTranslate?.openTranslateStudio({ scope: "chapter", chapter: ch, useChapterId: true, initialTranslatedText: cachedTr.text, targetLanguage: tgtCode });
+        }
       } else {
-        el("chapter-body").innerHTML = `<div class="empty-state-card"><p>No cached <strong>${escapeHtml(langLabel)}</strong> translation yet (0 API calls made automatically).</p><div class="empty-actions"><button class="btn btn-primary" id="inline-translate-btn" type="button">Translate Now (${escapeHtml(langLabel)})</button></div></div>`;
+        el("chapter-body").innerHTML = `<div class="empty-state-card"><p>No cached <strong>${escapeHtml(langLabel)}</strong> translation yet (0 API calls made automatically).</p><div class="empty-actions"><button class="btn btn-primary" id="inline-translate-btn" type="button">Translate Now (${escapeHtml(langLabel)})</button><button class="btn btn-secondary" id="open-studio-inline-btn" type="button">Open Translate Studio</button></div></div>`;
         el("inline-translate-btn").onclick = () => runTranslateForView(ch);
+        if (el("open-studio-inline-btn")) el("open-studio-inline-btn").onclick = () => window.RecallTranslate?.openTranslateStudio({ scope: "chapter", chapter: ch, useChapterId: true, targetLanguage: tgtCode });
       }
     } else {
       const rightPane = cachedTr
-        ? `<div class="split-pane-label">${escapeHtml(cachedTr.languageLabel)} · ${escapeHtml(cachedTr.styleLabel || "")}</div>${renderMarkdownWithToc(cachedTr.text).html}`
+        ? `<div class="split-pane-label">${escapeHtml(cachedTr.languageLabel)} · ${escapeHtml(cachedTr.styleLabel || "")} <button class="link-btn" id="open-studio-inline-btn" type="button" style="float:right">Edit / Save</button></div><div${rtlAttr}>${renderMarkdownWithToc(cachedTr.text).html}</div>`
         : `<div class="split-pane-label">${escapeHtml(langLabel)}</div><p class="muted small">Not translated yet. Click below only when you want to call Sarvam Translate.</p><button class="btn btn-primary btn-sm" id="inline-translate-btn" type="button">Translate Now</button>`;
       el("chapter-body").innerHTML = `<div class="split-grid"><div class="split-pane"><div class="split-pane-label">Original</div>${origHtml}</div><div class="split-pane">${rightPane}</div></div>`;
       if (el("inline-translate-btn")) el("inline-translate-btn").onclick = () => runTranslateForView(ch);
+      if (el("open-studio-inline-btn")) {
+        el("open-studio-inline-btn").onclick = () => window.RecallTranslate?.openTranslateStudio({ scope: "chapter", chapter: ch, useChapterId: true, initialTranslatedText: cachedTr?.text || "", targetLanguage: tgtCode });
+      }
     }
 
     el("chapter-body").querySelectorAll("[data-copy-code]").forEach((btn) => {
@@ -730,6 +821,7 @@
     } else {
       explainOut.hidden = true;
     }
+    if (window.RecallLibrary) window.RecallLibrary.renderChapterAttachments(ch);
   }
 
   async function renderPrView() {
@@ -828,7 +920,17 @@
       const tagCls = tag === "Goal" ? "badge-goal" : tag === "Mistake" ? "badge-mistake" : "badge-offline";
       const card = document.createElement("div");
       card.className = `saved-item ${note.pinned ? "note-pinned" : ""}`;
-      card.innerHTML = `<div class="saved-item-row"><span class="badge ${tagCls}">${escapeHtml(tag)}</span><div style="display:flex;gap:8px"><button class="link-btn" data-pin type="button">${note.pinned ? "Unpin" : "Pin"}</button><button class="link-btn danger-text" data-del type="button">Delete</button></div></div><div>${escapeHtml(note.text)}</div><div class="muted tiny">${escapeHtml(note.chapterTitle || "General")} · ${escapeHtml(formatTime(note.createdAt))}</div>`;
+      card.innerHTML = `<div class="saved-item-row"><span class="badge ${tagCls}">${escapeHtml(tag)}</span><div style="display:flex;gap:8px"><button class="link-btn" data-translate-note type="button">Translate</button><button class="link-btn" data-pin type="button">${note.pinned ? "Unpin" : "Pin"}</button><button class="link-btn danger-text" data-del type="button">Delete</button></div></div><div>${escapeHtml(note.text)}</div><div class="muted tiny">${escapeHtml(note.chapterTitle || "General")} · ${escapeHtml(formatTime(note.createdAt))}</div>`;
+      card.querySelector("[data-translate-note]").onclick = () => {
+        if (!window.RecallTranslate) return;
+        window.RecallTranslate.openTranslateStudio({
+          scope: "note",
+          title: `[${tag}] ${note.chapterTitle || "Study Note"}`,
+          content: note.text,
+          chapterId: note.chapterId || "",
+          note
+        });
+      };
       card.querySelector("[data-pin]").onclick = async () => {
         note.pinned = !note.pinned;
         saveCache();
@@ -865,12 +967,18 @@
 
   function renderAll() {
     applyTheme();
+    applyPanelLayout();
     renderSidebar();
+    updateTopbar();
+    if (window.RecallLibrary) window.RecallLibrary.renderAll();
     if (activeView === "pr") renderPrView();
-    else renderReader();
+    else if (activeView === "reader") renderReader();
     renderQuizzes();
     renderNotes();
     renderTimer();
+    if (window.RecallLearning?.refreshDashboard && (!authRequired || currentUser)) {
+      window.RecallLearning.refreshDashboard();
+    }
   }
 
   function switchTab(tabName) {
@@ -880,26 +988,37 @@
 
   async function handlePdfUpload(file) {
     if (!file) return;
+    const isImage = /^image\//i.test(file.type) || /\.(?:png|jpe?g|webp)$/i.test(file.name);
     const btn = el("upload-pdf-btn");
-    btn.disabled = true; btn.textContent = "Parsing PDF...";
+    btn.disabled = true; btn.textContent = isImage ? "Reading image..." : "Parsing PDF...";
     try {
       const res = await fetch("/api/pdf/parse", {
         method: "POST",
         credentials: "same-origin",
-        headers: authHeaders({ "Content-Type": "application/pdf", "X-Filename": encodeURIComponent(file.name), "X-Pages-Per-Chapter": "3" }),
+        headers: authHeaders({
+          "Content-Type": file.type || (isImage ? "application/octet-stream" : "application/pdf"),
+          "X-Filename": encodeURIComponent(file.name),
+          "X-Language": encodeURIComponent(prefs.language || "en-IN"),
+          "X-Pages-Per-Chapter": "3"
+        }),
         body: await file.arrayBuffer()
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "PDF parsing failed.");
+      if (!res.ok) { handleApiCodeError(data, res.status); throw new Error(data.error || "Upload parsing failed."); }
       if (data.chapters?.length) prefs.activeChapterId = data.chapters[0].id;
       savePrefs();
       await syncBook();
       setView("reader");
-      showToast(`Imported ${data.chapter_count} chapter(s) into chapters/pdf-imports/.`, "success");
+      const msg = data.is_image
+        ? `Image extracted via ${data.model || "Vision OCR"} and saved as a chapter.`
+        : (data.ocr_fallback
+            ? `Scanned PDF detected — imported ${data.pages_read || 1} page(s) via ${data.model || "Vision OCR"}.`
+            : `Imported ${data.chapter_count} chapter(s) into chapters/pdf-imports/.`);
+      showToast(msg, "success");
     } catch (err) {
       showToast(err.message, "error");
     } finally {
-      btn.disabled = false; btn.textContent = "Upload PDF"; el("pdf-input").value = "";
+      btn.disabled = false; btn.textContent = "Upload PDF / Image"; el("pdf-input").value = "";
     }
   }
 
@@ -1028,7 +1147,9 @@
     }
 
     const groups = [
+      { key: "collections", label: "Collections", items: data.collections || [] },
       { key: "chapters", label: "Chapters", items: data.chapters || [] },
+      { key: "documents", label: "Files", items: data.documents || [] },
       { key: "notes", label: "Notes", items: data.notes || [] },
       { key: "quizzes", label: "Quizzes", items: data.quizzes || [] },
       { key: "proposals", label: "Pull Requests", items: data.proposals || [] }
@@ -1048,8 +1169,16 @@
       for (const item of g.items) {
         const idx = searchHitsFlat.length;
         searchHitsFlat.push({ type: g.key, item });
-        const title = g.key === "notes" ? `[${item.tag || "Note"}] ${item.chapterTitle || "General"}` : (item.title || item.summary || "Result");
-        const snippetHtml = item.snippet ? highlightText(item.snippet, item.highlights) : escapeHtml(item.text || item.sectionTitle || item.status || "");
+        const title = g.key === "notes"
+          ? `[${item.tag || "Note"}] ${item.chapterTitle || "General"}`
+          : (g.key === "documents" ? item.filename : (item.title || item.summary || "Result"));
+        const snippetHtml = item.snippet
+          ? highlightText(item.snippet, item.highlights)
+          : escapeHtml(
+              g.key === "collections"
+                ? `${item.chapterCount || 0} chapter(s)`
+                : (g.key === "documents" ? (item.sourceKind === "link" ? item.sourceUrl : item.mimeType) : (item.text || item.collectionTitle || item.sectionTitle || item.status || ""))
+            );
         html += `<button type="button" class="search-hit" data-hit-idx="${idx}"><span class="search-hit-title">${escapeHtml(title)}</span>${snippetHtml ? `<span class="search-hit-snippet">${snippetHtml}</span>` : ""}</button>`;
       }
     }
@@ -1064,12 +1193,34 @@
   async function openSearchHit(entry) {
     if (!entry) return;
     hideSearchResults();
-    if (entry.type === "chapters") {
+    if (entry.type === "collections") {
+      prefs.activeCollectionId = entry.item.id;
+      prefs.collectionPanelHidden = false;
+      savePrefs();
+      const col = (book.collections || []).find((c) => c.id === entry.item.id);
+      if (col?.chapters?.length) {
+        prefs.activeChapterId = col.chapters[0].id;
+        savePrefs();
+        await loadChapter(col.chapters[0].id);
+      }
+      setView("reader");
+      renderAll();
+    } else if (entry.type === "chapters") {
       prefs.activeChapterId = entry.item.id;
+      if (entry.item.collectionId) prefs.activeCollectionId = entry.item.collectionId;
       savePrefs();
       await loadChapter(entry.item.id);
       setView("reader");
       renderAll();
+    } else if (entry.type === "documents") {
+      if (window.RecallLibrary?.openPreviewModal) {
+        window.RecallLibrary.openPreviewModal(entry.item);
+      } else {
+        setView("reader");
+        prefs.collectionPanelHidden = false;
+        savePrefs();
+        renderAll();
+      }
     } else if (entry.type === "notes") {
       noteFilter = "all";
       document.querySelectorAll(".filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.filter === "all"));
@@ -1091,6 +1242,48 @@
 
   function wireEvents() {
     el("menu-toggle").onclick = () => el("sidebar").classList.toggle("open");
+    if (el("toggle-left-sidebar-btn")) {
+      el("toggle-left-sidebar-btn").onclick = () => {
+        prefs.leftCollapsed = !prefs.leftCollapsed;
+        savePrefs();
+        applyPanelLayout();
+      };
+    }
+    if (el("toggle-right-panel-btn")) {
+      el("toggle-right-panel-btn").onclick = () => {
+        prefs.rightCollapsed = !prefs.rightCollapsed;
+        savePrefs();
+        applyPanelLayout();
+      };
+    }
+    window.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b" && !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) {
+        e.preventDefault();
+        prefs.leftCollapsed = !prefs.leftCollapsed;
+        savePrefs();
+        applyPanelLayout();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "j" && !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) {
+        e.preventDefault();
+        prefs.rightCollapsed = !prefs.rightCollapsed;
+        savePrefs();
+        applyPanelLayout();
+      }
+    });
+    if (el("open-dashboard-btn")) {
+      el("open-dashboard-btn").onclick = () => {
+        setView("dashboard");
+        el("sidebar").classList.remove("open");
+        if (window.RecallLearning?.onViewActivated) window.RecallLearning.onViewActivated("dashboard");
+      };
+    }
+    document.querySelectorAll("[data-workspace-view]").forEach((btn) => {
+      btn.onclick = () => {
+        const target = btn.dataset.workspaceView;
+        setView(target);
+        if (target === "reader") renderReader();
+        if (window.RecallLearning?.onViewActivated) window.RecallLearning.onViewActivated(target);
+      };
+    });
     el("sync-store-btn").onclick = () => { if (syncQueue) syncQueue.flush(true); syncBook(false); };
     el("sync-queue-pill").onclick = () => { el("sync-queue-panel").hidden = !el("sync-queue-panel").hidden; };
     if (el("auth-tab-login")) el("auth-tab-login").onclick = () => setAuthMode("login");
@@ -1098,56 +1291,6 @@
     if (el("settings-btn")) el("settings-btn").onclick = () => openSettingsModal();
     if (el("settings-close-btn")) el("settings-close-btn").onclick = () => { el("settings-overlay").hidden = true; };
 
-    if (el("settings-save-key-btn")) {
-      el("settings-save-key-btn").onclick = async () => {
-        const fb = el("settings-feedback");
-        const key = el("settings-api-key-input").value.trim();
-        if (!key) { fb.textContent = "Paste your Sarvam API key first."; fb.className = "auth-error"; fb.hidden = false; return; }
-        el("settings-save-key-btn").disabled = true;
-        try {
-          const meta = await apiPost("/api/settings/api-key", { api_key: key, verify: true });
-          el("settings-api-key-input").value = "";
-          fb.textContent = `Verified and encrypted (${meta.masked}).`;
-          fb.className = "auth-note";
-          fb.hidden = false;
-          await refreshSettingsModal();
-          await checkHealth();
-        } catch (err) {
-          fb.textContent = err.message;
-          fb.className = "auth-error";
-          fb.hidden = false;
-        } finally {
-          el("settings-save-key-btn").disabled = false;
-        }
-      };
-    }
-    if (el("settings-test-key-btn")) {
-      el("settings-test-key-btn").onclick = async () => {
-        const fb = el("settings-feedback");
-        try {
-          await apiPost("/api/settings/api-key/test", {});
-          fb.textContent = "Key works with Sarvam AI.";
-          fb.className = "auth-note";
-          fb.hidden = false;
-        } catch (err) {
-          fb.textContent = err.message;
-          fb.className = "auth-error";
-          fb.hidden = false;
-        }
-      };
-    }
-    if (el("settings-delete-key-btn")) {
-      el("settings-delete-key-btn").onclick = async () => {
-        if (!confirm("Delete your saved Sarvam API key?")) return;
-        await apiDelete("/api/settings/api-key");
-        await refreshSettingsModal();
-        await checkHealth();
-        const fb = el("settings-feedback");
-        fb.textContent = "Saved API key deleted.";
-        fb.className = "auth-note";
-        fb.hidden = false;
-      };
-    }
     if (el("settings-create-token-btn")) {
       el("settings-create-token-btn").onclick = async () => {
         const label = el("settings-token-label").value.trim() || "MCP Token";
@@ -1167,7 +1310,13 @@
     }
     if (el("settings-delete-account-btn")) {
       el("settings-delete-account-btn").onclick = async () => {
-        if (!confirm("Permanently delete your account and all saved chapters, notes, quizzes, and keys?")) return;
+        const ok = await confirmDialog({
+          title: "Delete your account?",
+          message: "This will permanently delete your account along with all saved chapters, notes, quizzes, and tokens. This cannot be undone.",
+          confirmText: "Delete Account",
+          danger: true,
+        });
+        if (!ok) return;
         await apiDelete("/api/account");
         if (db.clearCurrentUserData) await db.clearCurrentUserData();
         window.location.reload();
@@ -1192,7 +1341,7 @@
       if (el("settings-btn")) el("settings-btn").hidden = true;
       el("settings-overlay").hidden = true;
       if (el("ai-caps-tag")) el("ai-caps-tag").hidden = true;
-      if (el("no-key-tag")) { el("no-key-tag").hidden = false; el("no-key-tag").textContent = "AI inactive · Add key in Settings"; }
+      if (el("no-key-tag")) { el("no-key-tag").hidden = false; el("no-key-tag").textContent = "Sign in to start"; }
       showAuthOverlay(true);
     };
     el("auth-form").onsubmit = async (e) => {
@@ -1232,14 +1381,12 @@
         el("logout-btn").hidden = !authRequired;
         if (el("settings-btn")) el("settings-btn").hidden = !multiUserMode;
         showAuthOverlay(false);
-        setView("reader");
+        setView("dashboard");
         if (syncQueue) await syncQueue.load();
         await checkHealth();
         await syncBook(true);
+        if (window.RecallLearning?.onViewActivated) await window.RecallLearning.onViewActivated("dashboard");
         if (syncQueue) syncQueue.flush(true);
-        if (multiUserMode && !data.api_key?.configured) {
-          openSettingsModal("Welcome! Add your personal Sarvam API key to enable AI features.", true);
-        }
       } catch {
         errBox.textContent = "Could not reach server.";
         errBox.hidden = false;
@@ -1292,7 +1439,7 @@
           method: "POST",
           credentials: "same-origin",
           headers: authHeaders({
-            "Content-Type": "application/pdf",
+            "Content-Type": file.type || "application/octet-stream",
             "X-Filename": encodeURIComponent(file.name),
             "X-Language": encodeURIComponent(prefs.language),
             "X-Doc-Type": encodeURIComponent(el("doc-ai-type-select").value),
@@ -1312,11 +1459,159 @@
       } catch (err) {
         showToast(err.message, "error");
       } finally {
-        btn.disabled = false; btn.textContent = "Smart PDF (Doc AI)"; el("doc-ai-input").value = "";
+        btn.disabled = false; btn.textContent = "Smart Doc AI"; el("doc-ai-input").value = "";
       }
     };
 
+    const extractOverlay = el("extract-overlay");
+    let extractBusy = false;
+    function readFileAsBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const out = String(reader.result || "");
+          const comma = out.indexOf(",");
+          resolve(comma >= 0 ? out.slice(comma + 1) : out);
+        };
+        reader.onerror = () => reject(new Error("Could not read selected file."));
+        reader.readAsDataURL(file);
+      });
+    }
+    function closeExtractModal() {
+      if (extractBusy || !extractOverlay) return;
+      extractOverlay.hidden = true;
+    }
+    function syncExtractModeUi() {
+      const isVision = (el("extract-mode-select")?.value || "vision") === "vision";
+      const visionWrap = el("extract-vision-model-wrap");
+      const schemaWrap = el("extract-schema-wrap");
+      if (visionWrap) visionWrap.hidden = !isVision;
+      if (schemaWrap) schemaWrap.hidden = isVision;
+    }
+    if (el("doc-ai-extract-btn") && extractOverlay) {
+      el("extract-mode-select").onchange = syncExtractModeUi;
+      el("doc-ai-extract-btn").onclick = () => {
+        const langSelect = el("extract-lang-select");
+        if (langSelect) {
+          langSelect.innerHTML = languages.map((l) => `<option value="${escapeHtml(l.code)}">${escapeHtml(l.label)}</option>`).join("");
+          langSelect.value = prefs.language || "en-IN";
+        }
+        syncExtractModeUi();
+        el("extract-error").hidden = true;
+        el("extract-error").textContent = "";
+        extractOverlay.hidden = false;
+      };
+      el("extract-close-btn").onclick = closeExtractModal;
+      el("extract-cancel-btn").onclick = closeExtractModal;
+      extractOverlay.addEventListener("click", (e) => {
+        if (e.target === extractOverlay) closeExtractModal();
+      });
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !extractOverlay.hidden) closeExtractModal();
+      });
+      el("extract-file-input").onchange = (e) => {
+        const file = e.target.files?.[0];
+        const meta = el("extract-file-meta");
+        if (!file) { meta.hidden = true; meta.textContent = ""; return; }
+        const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+        meta.textContent = `${file.name} (${sizeMb} MB)`;
+        meta.hidden = false;
+      };
+      el("extract-form").onsubmit = async (e) => {
+        e.preventDefault();
+        if (extractBusy) return;
+        const errBox = el("extract-error");
+        errBox.hidden = true;
+        errBox.textContent = "";
+        const file = el("extract-file-input").files?.[0];
+        if (!file) {
+          errBox.textContent = "Choose a PNG, JPEG, WebP image, or PDF first.";
+          errBox.hidden = false;
+          return;
+        }
+        if (file.size > 15 * 1024 * 1024) {
+          errBox.textContent = "File exceeds the 15 MB limit.";
+          errBox.hidden = false;
+          return;
+        }
+        const selectedMode = el("extract-mode-select").value || "vision";
+        const isVision = selectedMode === "vision";
+        const rawSchema = isVision ? "" : el("extract-schema-input").value.trim();
+        if (rawSchema) {
+          try {
+            const parsed = JSON.parse(rawSchema);
+            if (!parsed || typeof parsed !== "object" || parsed.type !== "object" || !parsed.properties || typeof parsed.properties !== "object" || !Object.keys(parsed.properties).length) {
+              throw new Error('Schema root must be {"type": "object", "properties": {...}}.');
+            }
+          } catch (schemaErr) {
+            errBox.textContent = `Invalid JSON schema: ${schemaErr.message}`;
+            errBox.hidden = false;
+            return;
+          }
+        }
+        const submitBtn = el("extract-submit-btn");
+        extractBusy = true;
+        submitBtn.disabled = true;
+        submitBtn.textContent = isVision ? "Reading pages..." : "Extracting...";
+        try {
+          const dataBase64 = await readFileAsBase64(file);
+          const payload = {
+            filename: file.name,
+            language: el("extract-lang-select").value || prefs.language || "en-IN",
+            mode: selectedMode,
+            auto_orient: Boolean(el("extract-auto-orient").checked),
+            data_base64: dataBase64
+          };
+          if (isVision) {
+            payload.vision_model = el("extract-vision-model-select")?.value || "gemma4";
+          }
+          const rawInstructions = el("extract-instructions-input").value.trim();
+          if (rawInstructions) payload.instructions = rawInstructions;
+          if (rawSchema) payload.schema = rawSchema;
+
+          const res = await fetch("/api/ai/doc-ai/extract", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify(payload)
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            handleApiCodeError(data, res.status);
+            throw new Error(data.error || "Sarvam Doc AI extraction failed.");
+          }
+          extractOverlay.hidden = true;
+          el("extract-form").reset();
+          syncExtractModeUi();
+          el("extract-file-meta").hidden = true;
+          el("extract-file-meta").textContent = "";
+          await syncBook();
+          if (data.proposals?.length) {
+            activePrId = data.proposals[0].id;
+            setView("pr");
+            await renderPrView();
+          }
+          const note = typeof data.avg_confidence === "number"
+            ? ` (${(data.avg_confidence * 100).toFixed(1)}% avg confidence)`
+            : (data.pages_read ? ` (${data.pages_read} page(s) via ${data.model})` : "");
+          showToast(`Extracted to PR for review${note}.`, "success");
+        } catch (err) {
+          errBox.textContent = err.message || "Extraction failed.";
+          errBox.hidden = false;
+          showToast(err.message || "Extraction failed.", "error");
+        } finally {
+          extractBusy = false;
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Extract to PR";
+        }
+      };
+    }
+
     el("new-chapter-btn").onclick = async () => {
+      if (window.RecallLibrary) {
+        window.RecallLibrary.openNewChapterModal();
+        return;
+      }
       try {
         const created = await apiPost("/api/chapters", { title: "Untitled Chapter", content: "## Notes\n\nWrite your notes here...", section_id: "general", section_title: "General" });
         prefs.activeChapterId = created.id;
@@ -1335,7 +1630,13 @@
       const ch = activeChapterFull();
       if (!ch) return;
       if (activeView === "editor") { setView("reader"); renderReader(); }
-      else { el("edit-title-input").value = ch.title; el("edit-content-input").value = ch.content; setView("editor"); }
+      else {
+        el("edit-title-input").value = ch.title;
+        el("edit-content-input").value = ch.content;
+        const stats = el("editor-word-stats");
+        if (stats) stats.textContent = `Words: ${(ch.content.match(/\S+/g) || []).length} · Characters: ${ch.content.length}`;
+        setView("editor");
+      }
     };
 
     el("save-edit-btn").onclick = async () => {
@@ -1368,15 +1669,23 @@
 
     el("delete-chapter-btn").onclick = async () => {
       const ch = activeChapterMeta();
-      if (!ch || !confirm(`Delete "${ch.title}" from chapters/?`)) return;
+      if (!ch) return;
+      const ok = await confirmDialog({
+        title: "Move chapter to Trash?",
+        message: `"${ch.title}" will be moved to Trash where you can restore it anytime. Attached source files remain safely in your Library.`,
+        confirmText: "Move to Trash",
+        danger: true,
+      });
+      if (!ok) return;
       try {
-        await apiPost("/api/chapters/delete", { id: ch.id });
+        await apiPost("/api/chapters/delete", { id: ch.id, permanent: false });
         delete chapterCache[ch.id];
         activePrId = null;
         prefs.activeChapterId = null;
         savePrefs();
         await syncBook();
         setView("reader");
+        showToast(`Moved "${ch.title}" to Trash.`, "success");
       } catch (err) { showToast(err.message, "error"); }
     };
 
@@ -1407,7 +1716,13 @@
         showToast("Pull request merged to chapters/ (backup saved).", "success");
       } catch (err) {
         if (String(err.message).includes("changed")) {
-          if (confirm(`${err.message}\n\nForce merge anyway?`)) {
+          const ok = await confirmDialog({
+            title: "Chapter changed",
+            message: `${err.message}\n\nDo you want to force merge this pull request anyway?`,
+            confirmText: "Force Merge",
+            danger: true,
+          });
+          if (ok) {
             const merged = await apiPost("/api/reviews/merge", { id: activePrId, force: true });
             prefs.activeChapterId = merged.chapterId;
             savePrefs();
@@ -1437,6 +1752,7 @@
     el("translate-style-select").onchange = async (e) => {
       prefs.translateStyle = e.target.value;
       savePrefs();
+      if (window.RecallTranslate?.syncQuickSelectors) window.RecallTranslate.syncQuickSelectors();
       await hydrateAiCacheForChapter(activeChapterFull());
       renderReader();
     };
@@ -1459,22 +1775,26 @@
     });
     el("theme-toggle").onclick = () => { prefs.theme = THEMES[(THEMES.indexOf(prefs.theme) + 1) % THEMES.length]; savePrefs(); applyTheme(); };
 
-    async function runTranslateForView(ch) {
+    async function runTranslateForView(ch, explicitTargetLang = null) {
       if (!ch) return null;
-      if (prefs.language === "en-IN" && (!ch.detectedLanguage || ch.detectedLanguage.startsWith("English"))) {
-        showToast("Pick a target language (e.g. Hindi or Hinglish) before translating.", "");
-        return null;
-      }
+      const targetLang = explicitTargetLang || effectiveTranslateTarget();
+      const sourceLang = prefs.translateSourceLanguage || "auto";
+      const eff = window.RecallTranslate?.resolveEffectiveStyle
+        ? window.RecallTranslate.resolveEffectiveStyle(sourceLang, targetLang, prefs.translateStyle || "formal")
+        : { style: prefs.translateStyle || "formal" };
       const btn = el("translate-view-btn");
       btn.disabled = true; btn.textContent = "Translating...";
       try {
         const data = await apiPost("/api/ai/translate", {
           chapter_id: ch.id,
-          target_language: prefs.language,
-          style: prefs.translateStyle || "code-mixed",
+          source_language: sourceLang,
+          target_language: targetLang,
+          style: eff.style,
+          numerals_format: prefs.translateNumerals || "international",
+          preserve_markdown: true,
           create_pr: false
         });
-        const key = translationKey(ch);
+        const key = translationKey(ch, targetLang, data.style || eff.style);
         const entry = {
           key,
           kind: "translation",
@@ -1487,9 +1807,11 @@
         };
         aiViewCache.set(key, entry);
         await db.saveAiCache(entry);
-        if (prefs.readerMode === "original") prefs.readerMode = "split";
-        savePrefs();
-        renderReader();
+        if (!explicitTargetLang) {
+          if (prefs.readerMode === "original") prefs.readerMode = "split";
+          savePrefs();
+          renderReader();
+        }
         showToast(`${data.cached ? "Loaded cached" : "Translated to"} ${data.language_label} (${data.style_label}).`, "success");
         return data.proposed_content;
       } catch (err) {
@@ -1601,10 +1923,16 @@
 
     el("tts-btn").onclick = async () => {
       const ch = activeChapterFull(); if (!ch) return;
+      const ttsMeta = window.RecallTranslate?.findLang ? window.RecallTranslate.findLang(prefs.language) : null;
+      if (ttsMeta && ttsMeta.tts_supported === false) {
+        showToast(`${ttsMeta.label} is not yet supported by Bulbul TTS (supports 11 languages). Switch the top-bar study language to read aloud.`, "error");
+        return;
+      }
       const btn = el("tts-btn"); btn.disabled = true; btn.textContent = "Preparing...";
       try {
         let textToRead = ch.content;
-        const cachedTr = getCachedTranslation(ch);
+        const langTrKey = translationKey(ch, prefs.language);
+        const cachedTr = aiViewCache.get(langTrKey) || await db.getAiCache(langTrKey);
         const cachedExp = getCachedExplanation(ch);
         if (prefs.language !== "en-IN") {
           if (cachedTr) {
@@ -1613,7 +1941,7 @@
             textToRead = cachedExp.text;
           } else {
             btn.textContent = "Translating...";
-            const translated = await runTranslateForView(ch);
+            const translated = await runTranslateForView(ch, prefs.language);
             if (!translated) return;
             textToRead = translated;
           }
@@ -1655,19 +1983,27 @@
 
     el("translate-pr-btn").onclick = async () => {
       const ch = activeChapterFull(); if (!ch) return;
+      const targetLang = effectiveTranslateTarget();
+      const sourceLang = prefs.translateSourceLanguage || "auto";
+      const eff = window.RecallTranslate?.resolveEffectiveStyle
+        ? window.RecallTranslate.resolveEffectiveStyle(sourceLang, targetLang, prefs.translateStyle || "formal")
+        : { style: prefs.translateStyle || "formal" };
       const btn = el("translate-pr-btn"); btn.disabled = true; btn.textContent = "Translating...";
       try {
         const pr = await apiPost("/api/ai/translate", {
           chapter_id: ch.id,
-          target_language: prefs.language,
-          style: prefs.translateStyle || "code-mixed",
+          source_language: sourceLang,
+          target_language: targetLang,
+          style: eff.style,
+          numerals_format: prefs.translateNumerals || "international",
+          preserve_markdown: true,
           create_pr: true
         });
         activePrId = pr.id;
         await syncBook(); setView("pr"); await renderPrView();
         showToast("Translation PR queued in reviews/proposals/.", "success");
       } catch (err) { showToast(err.message, "error"); }
-      finally { btn.disabled = false; btn.textContent = "Translate Chapter as PR"; }
+      finally { btn.disabled = false; btn.textContent = "Translate as PR"; }
     };
 
     el("explain-btn").onclick = async () => {
@@ -1877,6 +2213,153 @@
         escapeHtml
       });
     }
+
+    if (window.RecallTranslate) {
+      window.RecallTranslate.init({
+        el,
+        getPrefs: () => prefs,
+        savePrefs,
+        apiGet,
+        apiPost,
+        authHeaders,
+        activeChapterMeta,
+        activeChapterFull,
+        selectChapter: async (chapterId, targetView = "reader") => {
+          prefs.activeChapterId = chapterId;
+          const hit = allChapters().find((c) => c.id === chapterId);
+          if (hit?.collectionId) prefs.activeCollectionId = hit.collectionId;
+          savePrefs();
+          await loadChapter(chapterId);
+          setView(targetView);
+          el("sidebar").classList.remove("open");
+          renderAll();
+        },
+        openProposal: async (prId) => {
+          activePrId = prId;
+          setView("pr");
+          el("sidebar").classList.remove("open");
+          await renderPrView();
+        },
+        onApiError: handleApiCodeError,
+        onTargetChanged: async () => {
+          await hydrateAiCacheForChapter(activeChapterFull());
+          renderReader();
+        },
+        onChapterTranslated: async (entry, targetLang, usedStyle) => {
+          prefs.translateTargetLanguage = targetLang;
+          prefs.translateStyle = usedStyle;
+          savePrefs();
+          aiViewCache.set(entry.key, entry);
+          await db.saveAiCache(entry);
+          if (prefs.readerMode === "original") prefs.readerMode = "split";
+          renderReader();
+        },
+        syncBook,
+        showToast,
+        escapeHtml,
+        renderMarkdown: (txt) => renderMarkdownWithToc(txt).html,
+        downloadFile
+      });
+    }
+
+    if (window.RecallLibrary) {
+      window.RecallLibrary.init({
+        el,
+        getBook: () => book,
+        getPrefs: () => prefs,
+        savePrefs,
+        apiGet,
+        apiPost,
+        apiDelete,
+        authHeaders,
+        activeChapterMeta,
+        activeChapterFull,
+        getAllChapters: allChapters,
+        loadChapter,
+        reloadActiveChapter: async () => {
+          const meta = activeChapterMeta();
+          if (meta) await loadChapter(meta.id);
+        },
+        setChapterCached: (fullCh) => {
+          if (fullCh?.id) chapterCache[fullCh.id] = fullCh;
+        },
+        selectChapter: async (chapterId, targetView = "reader") => {
+          prefs.activeChapterId = chapterId;
+          const hit = allChapters().find((c) => c.id === chapterId);
+          if (hit?.collectionId) prefs.activeCollectionId = hit.collectionId;
+          savePrefs();
+          await loadChapter(chapterId);
+          setView(targetView);
+          if (targetView === "editor") {
+            const full = chapterCache[chapterId];
+            if (full) {
+              el("edit-title-input").value = full.title;
+              el("edit-content-input").value = full.content;
+              const stats = el("editor-word-stats");
+              if (stats) stats.textContent = `Words: ${(full.content.match(/\S+/g) || []).length} · Characters: ${full.content.length}`;
+            }
+          }
+          el("sidebar").classList.remove("open");
+          renderAll();
+          if (window.RecallLearning?.onChapterChanged) window.RecallLearning.onChapterChanged(chapterId);
+        },
+        openProposal: async (prId) => {
+          activePrId = prId;
+          setView("pr");
+          el("sidebar").classList.remove("open");
+          await renderPrView();
+        },
+        setView,
+        getActiveView: () => activeView,
+        switchTab,
+        syncBook,
+        renderAll,
+        showToast,
+        confirmDialog,
+        escapeHtml
+      });
+    }
+
+    if (window.RecallLearning) {
+      window.RecallLearning.init({
+        el,
+        getPrefs: () => prefs,
+        savePrefs,
+        apiGet,
+        apiPost,
+        apiDelete,
+        activeChapterMeta,
+        activeChapterFull,
+        getAllChapters: allChapters,
+        selectChapter: async (chapterId, targetView = "learn") => {
+          prefs.activeChapterId = chapterId;
+          savePrefs();
+          await loadChapter(chapterId);
+          setView(targetView);
+          el("sidebar").classList.remove("open");
+          renderAll();
+          if (window.RecallLearning?.onViewActivated) await window.RecallLearning.onViewActivated(targetView);
+        },
+        setView,
+        getActiveView: () => activeView,
+        showToast,
+        confirmDialog,
+        escapeHtml,
+        renderMarkdown: (txt) => renderMarkdownWithToc(txt).html,
+        downloadFile,
+        speakText: async (txt) => {
+          try {
+            const split = await apiPost("/api/ai/tts-chunks", { text: String(txt || "") });
+            if (!split.chunks?.length) { showToast("Nothing to read aloud.", "error"); return; }
+            ttsChunks = split.chunks;
+            ttsLanguage = prefs.language;
+            await playTtsChunk(0);
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        }
+      });
+    }
   }
 
   function registerServiceWorker() {
@@ -1916,11 +2399,15 @@
       onSynced: () => syncBook(true)
     });
     await syncQueue.load();
+    setView(activeView);
     renderAll();
     registerServiceWorker();
     if (authed) {
       await checkHealth();
       await syncBook(true);
+      if (window.RecallLearning?.onViewActivated && activeView === "dashboard") {
+        await window.RecallLearning.onViewActivated("dashboard");
+      }
       await syncQueue.flush();
     }
   }

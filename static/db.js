@@ -225,6 +225,16 @@
     }
     chapHits.sort((a, b) => b.score - a.score);
 
+    const collectionHits = (book?.collections || []).filter((col) => {
+      const hay = `${col.title || ""} ${col.description || ""}`.toLowerCase();
+      return tokens.every((t) => hay.includes(t));
+    }).map((col) => ({
+      id: col.id,
+      title: col.title,
+      description: col.description || "",
+      chapterCount: col.chapterCount || (col.chapters || []).length
+    }));
+
     const noteHits = (book?.notes || []).filter((n) => {
       const hay = `${n.text || ""} ${n.tag || ""} ${n.chapterTitle || ""}`.toLowerCase();
       return tokens.every((t) => hay.includes(t));
@@ -240,7 +250,9 @@
     });
 
     return {
+      collections: collectionHits.slice(0, limit),
       chapters: chapHits.slice(0, limit),
+      documents: [],
       notes: noteHits.slice(0, limit),
       quizzes: quizHits.slice(0, limit),
       proposals: propHits.slice(0, limit),

@@ -246,7 +246,14 @@ class TestSarvamByokContext(unittest.TestCase):
 class TestFastApiMultiUserIsolation(unittest.TestCase):
     def setUp(self) -> None:
         self.master_key = secrets.token_hex(32)
-        self.env_patch = patch.dict(os.environ, {"RECALL_MASTER_KEY": self.master_key, "RECALL_COOKIE_SECURE": "0"})
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "RECALL_MASTER_KEY": self.master_key,
+                "RECALL_COOKIE_SECURE": "0",
+                "RECALL_ALLOW_SHARED_KEY": "0",
+            },
+        )
         self.env_patch.start()
         self.store = InMemoryMultiUserStore()
         self.app = app_fastapi.create_app(store=self.store)
@@ -374,6 +381,41 @@ class TestFastApiMultiUserIsolation(unittest.TestCase):
         alice.delete("/api/account", headers={"X-CSRF-Token": a_relogin["csrf_token"]})
         self.assertEqual(bob.get("/api/book").status_code, 200)
         self.assertEqual(bob.get("/api/book").json()["sections"][0]["chapters"][0]["title"], "Bob Public")
+
+    def test_shared_server_key_fallback_when_enabled(self):
+        with patch.dict(os.environ, {"RECALL_ALLOW_SHARED_KEY": "1", "SARVAM_API_KEY": "sk_shared_server_KEY9"}):
+            client = TestClient(self.app)
+            data = self._signup(client, "shared@example.com")
+            self.assertTrue(data["api_key"]["configured"])
+            self.assertEqual(data["api_key"]["source"], "shared")
+            self.assertNotIn("sk_shared_server_KEY9", str(data))
+            self.assertNotIn("KEY9", str(data))
+
+            health = client.get("/api/health").json()
+            self.assertTrue(health["api_key_configured"])
+            self.assertEqual(health["api_key_source"], "shared")
+
+            hdr = {"X-CSRF-Token": data["csrf_token"]}
+            with patch.object(app_fastapi, "identify_text_language") as mock_id:
+                def check_shared(txt):
+                    self.assertEqual(sarvam_service._BYOK_API_KEY.get(), "sk_shared_server_KEY9")
+                    self.assertTrue(sarvam_service._BYOK_STRICT.get())
+                    return {"language_label": "English", "language_code": "en-IN"}
+                mock_id.side_effect = check_shared
+                res = client.post("/api/ai/identify", json={"text": "hello"}, headers=hdr)
+                self.assertEqual(res.status_code, 200)
+
+            # Personal key overrides shared key
+            client.post("/api/settings/api-key", json={"api_key": "sk_user_custom_KEY2"}, headers=hdr)
+            meta = client.get("/api/settings/api-key").json()
+            self.assertEqual(meta["source"], "personal")
+            with patch.object(app_fastapi, "identify_text_language") as mock_id:
+                def check_personal(txt):
+                    self.assertEqual(sarvam_service._BYOK_API_KEY.get(), "sk_user_custom_KEY2")
+                    return {"language_label": "English", "language_code": "en-IN"}
+                mock_id.side_effect = check_personal
+                res = client.post("/api/ai/identify", json={"text": "hello"}, headers=hdr)
+                self.assertEqual(res.status_code, 200)
 
 
 if __name__ == "__main__":
