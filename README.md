@@ -9,12 +9,12 @@
 
 ```mermaid
 flowchart LR
-  UI["Recall Android App (Flet 1.2.1)\nflet_app.py + flet_ai_studio.py + flet_extra_views.py"] --> MOB["Mobile Helpers\nflet_mobile.py (Mic, Speaker, SafeArea, Uploads)"]
-  UI --> CLIENT["API Client\nrecall_client.py (100/100 REST routes)"]
-  CLIENT -->|HTTP(S) + Cookies + X-CSRF-Token| API["FastAPI Backend\napp_fastapi.py"]
+  UI["Recall Android App (Flet 1.2.1) — flet_app.py + flet_ai_studio.py + flet_extra_views.py"] --> MOB["Mobile Helpers — flet_mobile.py (Mic, Speaker, SafeArea, Uploads)"]
+  UI --> CLIENT["API Client — recall_client.py (100/100 REST routes)"]
+  CLIENT -->|"HTTPS + Cookies + X-CSRF-Token"| API["FastAPI Backend — app_fastapi.py"]
   API --> DB["PostgreSQL (RDS / Neon)"]
-  API --> VAULT["AES-256-GCM Vault\ncrypto_vault.py"]
-  API --> AI["Sarvam AI\n(12 Integrations)"]
+  API --> VAULT["AES-256-GCM Vault — crypto_vault.py"]
+  API --> AI["Sarvam AI (12 Integrations)"]
 ```
 
 ---
@@ -43,7 +43,7 @@ flowchart LR
 | [flet_app.py](./flet_app.py) | Main Flet Material 3 app shell, Auth (Sign In / Sign Up), 5 tabs, Reader/Editor, Audio & FilePicker handlers |
 | [flet_ai_studio.py](./flet_ai_studio.py) | Chapter AI Studio, interactive Quiz Player, SM-2 Flashcards, PR Diff Viewer / Draft Editor / Prism check, Math Verifier |
 | [flet_extra_views.py](./flet_extra_views.py) | Full Exam Assessment Runner (`/submit`), Topics & Learning Packs, Documents / Doc AI Hub, Chapter Attachments |
-| [flet_mobile.py](./flet_mobile.py) | Android/iOS helpers: WAV/AACLC mic recorder config, speaker `AudioContext` + release cleanup, `SafeArea` & platform checks, 25 MB memory-safe `FilePicker`, default server URL (`10.0.2.2:8000` on Android) |
+| [flet_mobile.py](./flet_mobile.py) | Android/iOS helpers: WAV/AACLC mic recorder config, speaker `AudioContext` + release cleanup, persistent Bulbul TTS WAV cache (`60 MB` LRU), `SafeArea` & platform checks, 25 MB memory-safe `FilePicker`, live HTTPS default URL |
 | [recall_client.py](./recall_client.py) | `httpx` client covering **100 / 100** FastAPI REST routes with cookies, `X-CSRF-Token`, and split mobile timeouts |
 | [theme_tokens.py](./theme_tokens.py) | Light / Sepia / Dark color palettes, spacing/radius/font constants, `SUPPORTED_LANGUAGES`, `TRANSLATE_STYLES`, `TTS_SPEEDS` |
 | [pyproject.toml](./pyproject.toml) | Flet Android/iOS build config, pinned dependencies, Android permissions, and iOS usage descriptions |
@@ -83,16 +83,18 @@ flowchart LR
 
 ## Mobile Protections Built In
 
-- **Mic (`saaras:v3` / `dictate-v1`):** Prefers 16 kHz mono WAV (falls back to `AACLC` `.m4a`), uses `AndroidAudioSource.VOICE_RECOGNITION`, noise suppression, echo cancel, auto-gain, Bluetooth routing, temp-file cleanup, and stops/cancels cleanly on logout.
-- **Speaker (`bulbul:v4-flash`):** Temp `.wav` on mobile (`data:audio/wav;base64,...` on web), `DUCK_OTHERS` + `respect_silence=False`, `pause() → release()` cleanup to prevent Android `AudioTrack` leaks, and auto-stops TTS before starting the mic.
+- **Mic (`saaras:v3` / `dictate-v1`):** Prefers 16 kHz mono WAV (falls back to `AACLC` `.m4a` with `AndroidAudioSource.DEFAULT_SOURCE`), noise suppression, echo cancel, auto-gain, Bluetooth routing, tiny-clip guard (< 500 bytes), temp-file cleanup, and stops/cancels cleanly on logout.
+- **Speaker (`bulbul:v4-flash`):** Persistent local WAV cache on mobile (`FLET_APP_STORAGE_DATA/recall_tts_cache`, 60 MB LRU) + per-user server cache (`cache/tts/users/<hashed-user-id>/`, 30-day TTL), `TTS (Text-to-Speech)` toggle, `DUCK_OTHERS` + `respect_silence=False`, Markdown stripping before TTS, `on_state_change` reset, `pause() → release()` cleanup, and auto-stops TTS before starting the mic.
 - **Layout & Stability:** `ft.SafeArea` on every screen, guarded desktop `page.window.*` sizing, `threading.RLock()` around UI updates, and `with_data=False` file streaming on Android (25 MB guard).
 - **Web Preview Note:** Browser mic recordings return a `blob:` URL that Python can't read directly — use **Upload Audio** next to the mic button during `--web` preview; native Android APKs read local recording paths directly.
 
 ---
 
-## Key Backend Fix Included
+## Key Backend Fixes Included
 
-- In [app_fastapi.py](./app_fastapi.py) line `1746`, fixed `grade_spoken_answer` argument order (`title, content, question, answer, ...`), which previously raised `TypeError: got multiple values for argument 'question'` on **Speak-to-Recall**.
+- **`app_fastapi.py`:** Fixed `grade_spoken_answer` argument order (`title, content, question, answer, ...`), preventing `TypeError: got multiple values for argument 'question'` on **Speak-to-Recall**, and routed `/api/ai/tts` and `/api/ai/voice-tutor` through per-user persistent Bulbul WAV caching (`ai_cache.py`).
+- **`sarvam_extensions.py`:** Defensively deduplicates a trailing matching `user` message in `voice_tutor_turn`.
+- **`pg_store.py`:** Added `pg_advisory_xact_lock(724319551)` to serialize `init_schema()` across concurrent Uvicorn workers and prevent startup `DeadlockDetected`.
 
 ---
 
