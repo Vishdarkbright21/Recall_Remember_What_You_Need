@@ -9,8 +9,6 @@ window.RecallLibrary = (() => {
   let prFilter = "all";
   let openDropdownEl = null;
   let openMenuEl = null;
-  let openMenuAnchor = null;
-  let justClosedMenu = false;
   let cameraStream = null;
 
   const COLORS = ["#0f766e", "#2563eb", "#7c3aed", "#b45309", "#dc2626", "#059669"];
@@ -88,7 +86,6 @@ window.RecallLibrary = (() => {
     if (openMenuEl) {
       openMenuEl.remove();
       openMenuEl = null;
-      openMenuAnchor = null;
     }
   }
 
@@ -103,10 +100,6 @@ window.RecallLibrary = (() => {
   }
 
   function showContextMenu(anchorEl, items) {
-    if (openMenuEl && openMenuAnchor === anchorEl) {
-      closeMenus();
-      return;
-    }
     closeMenus();
     const menu = document.createElement("div");
     menu.className = "ctx-menu";
@@ -137,7 +130,6 @@ window.RecallLibrary = (() => {
     menu.style.top = `${Math.max(10, top)}px`;
     menu.style.left = `${left}px`;
     openMenuEl = menu;
-    openMenuAnchor = anchorEl;
   }
 
   function collections() {
@@ -183,7 +175,7 @@ window.RecallLibrary = (() => {
     overlay.className = "auth-overlay lib-modal-overlay";
     overlay.innerHTML = `
       <div class="auth-card lib-modal-card${wide ? " lib-modal-wide" : ""}" role="dialog" aria-modal="true">
-        <div class="saved-item-row lib-modal-head" style="align-items:flex-start">
+        <div class="saved-item-row" style="align-items:flex-start">
           <div style="min-width:0">
             <div class="brand-name">${esc(title)}</div>
             ${subtitle ? `<div class="brand-sub">${esc(subtitle)}</div>` : ""}
@@ -325,23 +317,11 @@ window.RecallLibrary = (() => {
     const visible = inLibraryViews && !ctx.getPrefs().collectionPanelHidden;
     panel.hidden = !visible;
     ctx.el("workspace-body")?.classList.toggle("with-collection-panel", visible);
-    ctx.syncMobileBackdrop?.();
     if (!visible) return;
 
     const col = activeCollection();
     if (!col) {
-      panel.innerHTML = `
-        <div class="col-panel-head">
-          <div class="col-head-meta"><div class="col-head-title">Collections</div></div>
-          <button class="icon-btn-sm col-panel-close-btn" id="col-panel-close-btn" type="button" title="Close collection panel" aria-label="Close collection panel">×</button>
-        </div>
-        <div class="muted small" style="padding:14px">Create a collection to organize your chapters.</div>
-      `;
-      panel.querySelector("#col-panel-close-btn").onclick = () => {
-        ctx.getPrefs().collectionPanelHidden = true;
-        ctx.savePrefs();
-        renderCollectionPanel();
-      };
+      panel.innerHTML = `<div class="muted small" style="padding:14px">Create a collection to organize your chapters.</div>`;
       return;
     }
     const chapters = col.chapters || [];
@@ -358,7 +338,6 @@ window.RecallLibrary = (() => {
           <div class="muted tiny">${esc(visLabel)} · ${chapters.length} ch · ${fCount} file${fCount === 1 ? "" : "s"}${col.updatedAt ? ` · ${esc(relativeTime(col.updatedAt))}` : ""}</div>
         </div>
         <button class="icon-btn-sm" id="col-panel-more-btn" type="button" aria-label="Collection options">⋯</button>
-        <button class="icon-btn-sm col-panel-close-btn" id="col-panel-close-btn" type="button" title="Close collection panel" aria-label="Close collection panel">×</button>
       </div>
       <div class="col-tabs" role="tablist">
         <button class="col-tab${activeCollectionTab === "chapters" ? " active" : ""}" data-col-tab="chapters" type="button">Chapters</button>
@@ -369,14 +348,7 @@ window.RecallLibrary = (() => {
       <div class="col-panel-body" id="col-panel-body"></div>
     `;
 
-    panel.querySelector("#col-panel-close-btn").onclick = () => {
-      ctx.getPrefs().collectionPanelHidden = true;
-      ctx.savePrefs();
-      renderCollectionPanel();
-    };
-
     panel.querySelector("#col-panel-more-btn").onclick = (e) => {
-      e.stopPropagation();
       const items = [
         { label: "New Blank Chapter", onClick: () => openNewChapterModal(col.id) },
         { label: "Upload PDF / Image", onClick: () => openImportFirstModal(col.id) },
@@ -511,9 +483,6 @@ window.RecallLibrary = (() => {
       const ch = chapters.find((item) => item.id === cid);
       if (!ch) return;
       card.querySelector(".uni-ch-main").onclick = async () => {
-        if (ctx.isMobileViewport?.()) {
-          ctx.getPrefs().collectionPanelHidden = true;
-        }
         await ctx.selectChapter(cid, "reader");
       };
       card.querySelector("[data-ch-more]").onclick = (e) => {
@@ -1816,49 +1785,9 @@ window.RecallLibrary = (() => {
   function init(appCtx) {
     ctx = appCtx;
 
-    // Close dropdowns/context menus on outside pointerdown/click, and close floating collection panel on outside click (<=1180px)
-    document.addEventListener("pointerdown", (e) => {
-      const target = e.target;
-      const inCtx = Boolean(target?.closest?.(".ctx-menu"));
-      const inDrop = Boolean(target?.closest?.(".dropdown-wrap"));
-      const onAnchor = Boolean(openMenuAnchor && openMenuAnchor.contains(target));
-      if ((openMenuEl || openDropdownEl) && !inCtx && !inDrop && !onAnchor) {
-        closeMenus();
-        justClosedMenu = true;
-      }
-    });
-    document.addEventListener("pointerup", () => {
-      if (justClosedMenu) setTimeout(() => { justClosedMenu = false; }, 0);
-    });
-    document.addEventListener("pointercancel", () => {
-      justClosedMenu = false;
-    });
+    // Close dropdowns/context menus on outside click / Escape
     document.addEventListener("click", (e) => {
-      const target = e.target;
-      if (!target?.closest?.(".dropdown-wrap") && !target?.closest?.(".ctx-menu") && !(openMenuAnchor && openMenuAnchor.contains(target))) {
-        closeMenus();
-      }
-      if (justClosedMenu) {
-        justClosedMenu = false;
-        return;
-      }
-      if (
-        !ctx.getPrefs().collectionPanelHidden &&
-        window.matchMedia("(max-width: 1180px)").matches &&
-        !target?.closest?.("#collection-panel") &&
-        !target?.closest?.("#toggle-collection-panel-btn") &&
-        !target?.closest?.("#sidebar") &&
-        !target?.closest?.("#study-panel") &&
-        !target?.closest?.("#menu-toggle") &&
-        !target?.closest?.("#mobile-study-toggle") &&
-        !target?.closest?.(".ctx-menu") &&
-        !target?.closest?.(".dropdown-wrap") &&
-        !target?.closest?.(".auth-overlay")
-      ) {
-        ctx.getPrefs().collectionPanelHidden = true;
-        ctx.savePrefs();
-        renderCollectionPanel();
-      }
+      if (!e.target.closest(".dropdown-wrap") && !e.target.closest(".ctx-menu")) closeMenus();
     });
     document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenus(); });
 
@@ -1887,11 +1816,7 @@ window.RecallLibrary = (() => {
 
     if (ctx.el("toggle-collection-panel-btn")) {
       ctx.el("toggle-collection-panel-btn").onclick = () => {
-        const nextHidden = !ctx.getPrefs().collectionPanelHidden;
-        if (!nextHidden && ctx.isMobileViewport?.()) {
-          ctx.closeMobileDrawers?.();
-        }
-        ctx.getPrefs().collectionPanelHidden = nextHidden;
+        ctx.getPrefs().collectionPanelHidden = !ctx.getPrefs().collectionPanelHidden;
         ctx.savePrefs();
         renderCollectionPanel();
       };
@@ -1902,7 +1827,6 @@ window.RecallLibrary = (() => {
       btn.onclick = async () => {
         const target = btn.dataset.sidebarNav;
         ctx.el("sidebar")?.classList.remove("open");
-        ctx.el("study-panel")?.classList.remove("open");
         if (target === "library") {
           ctx.getPrefs().collectionPanelHidden = false;
           ctx.savePrefs();
@@ -1976,7 +1900,6 @@ window.RecallLibrary = (() => {
   return {
     init,
     reset,
-    closeMenus,
     renderAll,
     renderSidebarCollections,
     renderCollectionPanel,

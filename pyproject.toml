@@ -1,0 +1,38 @@
+[project]
+name = "recall-android"
+version = "0.1.0"
+description = "Recall — Multi-user Study OS powered by Sarvam AI (Android / iOS / Web)"
+requires-python = ">=3.11"
+dependencies = [
+  "flet==1.2.1",
+  "flet-audio==1.2.1",
+  "flet-audio-recorder==1.2.1",
+  "httpx>=0.27.0",
+]
+
+[tool.flet]
+org = "com.recall.study"
+product = "Recall"
+company = "Recall"
+
+[tool.flet.app]
+path = "."
+module = "flet_app"
+
+[tool.flet.android]
+# Enable cleartext HTTP for local dev (e.g. http://10.0.2.2:8000 or LAN IP).
+# Set to false before shipping a production HTTPS build.
+manifest_application = { "usesCleartextTraffic" = "false" }
+
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
+"android.permission.ACCESS_NETWORK_STATE" = true
+"android.permission.RECORD_AUDIO" = true
+"android.permission.MODIFY_AUDIO_SETTINGS" = true
+"android.permission.READ_MEDIA_AUDIO" = true
+"android.permission.READ_MEDIA_IMAGES" = true
+"android.permission.READ_EXTERNAL_STORAGE" = { "maxSdkVersion" = "32" }
+
+[tool.flet.ios.info]
+NSMicrophoneUsageDescription = "Recall uses the microphone for Saaras STT voice tutor and Dictate study notes."
+NSPhotoLibraryUsageDescription = "Recall accesses photos so you can extract text from handwritten notes and scans."

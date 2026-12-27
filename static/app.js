@@ -25,17 +25,13 @@
     return safe ? `${PREFS_KEY}_${safe}` : PREFS_KEY;
   }
 
-  function isMobileViewport() {
-    return typeof window !== "undefined" && window.matchMedia("(max-width: 860px)").matches;
-  }
-
   function loadPrefs(userId = null) {
     const defaults = {
       theme: "light",
       language: "en-IN",
       activeChapterId: null,
       activeCollectionId: null,
-      collectionPanelHidden: isMobileViewport(),
+      collectionPanelHidden: false,
       collapsedSections: {},
       readerMode: "original",
       translateStyle: "formal",
@@ -53,9 +49,7 @@
       const parsed = JSON.parse(localStorage.getItem(prefsStorageKey(userId)) || "{}");
       delete parsed.translations;
       delete parsed.explanations;
-      const merged = { ...defaults, ...parsed };
-      if (isMobileViewport()) merged.collectionPanelHidden = true;
-      return merged;
+      return { ...defaults, ...parsed };
     } catch {
       return defaults;
     }
@@ -618,66 +612,6 @@
       rightBtn.setAttribute("aria-pressed", String(rightClosed));
       rightBtn.title = rightClosed ? "Show AI panel (Ctrl+J)" : "Collapse AI panel (Ctrl+J)";
     }
-    syncMobileBackdrop();
-  }
-
-  function syncMobileBackdrop() {
-    const mobile = isMobileViewport();
-    const sidebar = el("sidebar");
-    const studyPanel = el("study-panel");
-    const colPanel = el("collection-panel");
-    const backdrop = el("mobile-backdrop");
-    const sidebarOpen = Boolean(mobile && sidebar?.classList.contains("open"));
-    const studyOpen = Boolean(mobile && studyPanel?.classList.contains("open"));
-    const colOpen = Boolean(mobile && colPanel && !colPanel.hidden);
-    const anyOpen = sidebarOpen || studyOpen || colOpen;
-    if (backdrop) backdrop.hidden = !anyOpen;
-    document.body.classList.toggle("drawer-open", anyOpen);
-    const mobileStudyBtn = el("mobile-study-toggle");
-    if (mobileStudyBtn) mobileStudyBtn.setAttribute("aria-pressed", String(studyOpen));
-    const menuBtn = el("menu-toggle");
-    if (menuBtn) menuBtn.setAttribute("aria-pressed", String(sidebarOpen));
-  }
-
-  function closeMobileSidebar() {
-    el("sidebar")?.classList.remove("open");
-    syncMobileBackdrop();
-  }
-
-  function closeMobileStudyPanel() {
-    el("study-panel")?.classList.remove("open");
-    syncMobileBackdrop();
-  }
-
-  function closeMobileDrawers() {
-    window.RecallLibrary?.closeMenus?.();
-    el("sidebar")?.classList.remove("open");
-    el("study-panel")?.classList.remove("open");
-    if (isMobileViewport() && !prefs.collectionPanelHidden) {
-      prefs.collectionPanelHidden = true;
-      window.RecallLibrary?.renderCollectionPanel?.();
-    }
-    syncMobileBackdrop();
-  }
-
-  function openMobileSidebar() {
-    el("study-panel")?.classList.remove("open");
-    if (isMobileViewport() && !prefs.collectionPanelHidden) {
-      prefs.collectionPanelHidden = true;
-      window.RecallLibrary?.renderCollectionPanel?.();
-    }
-    el("sidebar")?.classList.add("open");
-    syncMobileBackdrop();
-  }
-
-  function openMobileStudyPanel() {
-    el("sidebar")?.classList.remove("open");
-    if (isMobileViewport() && !prefs.collectionPanelHidden) {
-      prefs.collectionPanelHidden = true;
-      window.RecallLibrary?.renderCollectionPanel?.();
-    }
-    el("study-panel")?.classList.add("open");
-    syncMobileBackdrop();
   }
 
   function updateTopbar() {
@@ -1047,12 +981,9 @@
     }
   }
 
-  function switchTab(tabName, opts = {}) {
+  function switchTab(tabName) {
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tabName));
     document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
-    if (isMobileViewport() && opts.openPanel !== false) {
-      openMobileStudyPanel();
-    }
   }
 
   async function handlePdfUpload(file) {
@@ -1306,36 +1237,11 @@
       setView("pr");
       await renderPrView();
     }
-    closeMobileSidebar();
+    el("sidebar").classList.remove("open");
   }
 
   function wireEvents() {
-    el("menu-toggle").onclick = () => {
-      if (el("sidebar").classList.contains("open")) closeMobileSidebar();
-      else openMobileSidebar();
-    };
-    if (el("close-sidebar-btn")) {
-      el("close-sidebar-btn").onclick = () => closeMobileSidebar();
-    }
-    if (el("mobile-study-toggle")) {
-      el("mobile-study-toggle").onclick = () => {
-        if (el("study-panel")?.classList.contains("open")) closeMobileStudyPanel();
-        else openMobileStudyPanel();
-      };
-    }
-    if (el("close-study-panel-btn")) {
-      el("close-study-panel-btn").onclick = () => closeMobileStudyPanel();
-    }
-    if (el("mobile-backdrop")) {
-      el("mobile-backdrop").onclick = () => closeMobileDrawers();
-    }
-    window.addEventListener("resize", () => {
-      if (!isMobileViewport()) {
-        el("sidebar")?.classList.remove("open");
-        el("study-panel")?.classList.remove("open");
-      }
-      syncMobileBackdrop();
-    });
+    el("menu-toggle").onclick = () => el("sidebar").classList.toggle("open");
     if (el("toggle-left-sidebar-btn")) {
       el("toggle-left-sidebar-btn").onclick = () => {
         prefs.leftCollapsed = !prefs.leftCollapsed;
@@ -1361,22 +1267,12 @@
         prefs.rightCollapsed = !prefs.rightCollapsed;
         savePrefs();
         applyPanelLayout();
-      } else if (e.key === "Escape") {
-        const settingsOv = el("settings-overlay");
-        if (settingsOv && !settingsOv.hidden) {
-          settingsOv.hidden = true;
-          return;
-        }
-        const anyModalOpen = Array.from(document.querySelectorAll(".auth-overlay")).some((ov) => !ov.hidden);
-        if (!anyModalOpen && isMobileViewport()) {
-          closeMobileDrawers();
-        }
       }
     });
     if (el("open-dashboard-btn")) {
       el("open-dashboard-btn").onclick = () => {
         setView("dashboard");
-        closeMobileSidebar();
+        el("sidebar").classList.remove("open");
         if (window.RecallLearning?.onViewActivated) window.RecallLearning.onViewActivated("dashboard");
       };
     }
@@ -1394,11 +1290,6 @@
     if (el("auth-tab-signup")) el("auth-tab-signup").onclick = () => setAuthMode("signup");
     if (el("settings-btn")) el("settings-btn").onclick = () => openSettingsModal();
     if (el("settings-close-btn")) el("settings-close-btn").onclick = () => { el("settings-overlay").hidden = true; };
-    if (el("settings-overlay")) {
-      el("settings-overlay").addEventListener("click", (e) => {
-        if (e.target === el("settings-overlay")) el("settings-overlay").hidden = true;
-      });
-    }
 
     if (el("settings-create-token-btn")) {
       el("settings-create-token-btn").onclick = async () => {
@@ -2141,7 +2032,7 @@
     };
 
     document.querySelectorAll(".chip").forEach((chip) => { chip.onclick = () => { el("pr-instruction-input").value = chip.dataset.preset; }; });
-    document.querySelectorAll(".tab").forEach((tab) => { tab.onclick = () => switchTab(tab.dataset.tab, { openPanel: false }); });
+    document.querySelectorAll(".tab").forEach((tab) => { tab.onclick = () => switchTab(tab.dataset.tab); });
 
     el("record-voice-btn").onclick = toggleRecording;
     el("upload-audio-btn").onclick = () => el("audio-input").click();
@@ -2340,13 +2231,13 @@
           savePrefs();
           await loadChapter(chapterId);
           setView(targetView);
-          closeMobileSidebar();
+          el("sidebar").classList.remove("open");
           renderAll();
         },
         openProposal: async (prId) => {
           activePrId = prId;
           setView("pr");
-          closeMobileSidebar();
+          el("sidebar").classList.remove("open");
           await renderPrView();
         },
         onApiError: handleApiCodeError,
@@ -2408,14 +2299,14 @@
               if (stats) stats.textContent = `Words: ${(full.content.match(/\S+/g) || []).length} · Characters: ${full.content.length}`;
             }
           }
-          closeMobileSidebar();
+          el("sidebar").classList.remove("open");
           renderAll();
           if (window.RecallLearning?.onChapterChanged) window.RecallLearning.onChapterChanged(chapterId);
         },
         openProposal: async (prId) => {
           activePrId = prId;
           setView("pr");
-          closeMobileSidebar();
+          el("sidebar").classList.remove("open");
           await renderPrView();
         },
         setView,
@@ -2425,10 +2316,7 @@
         renderAll,
         showToast,
         confirmDialog,
-        escapeHtml,
-        isMobileViewport,
-        syncMobileBackdrop,
-        closeMobileDrawers
+        escapeHtml
       });
     }
 
@@ -2448,7 +2336,7 @@
           savePrefs();
           await loadChapter(chapterId);
           setView(targetView);
-          closeMobileSidebar();
+          el("sidebar").classList.remove("open");
           renderAll();
           if (window.RecallLearning?.onViewActivated) await window.RecallLearning.onViewActivated(targetView);
         },

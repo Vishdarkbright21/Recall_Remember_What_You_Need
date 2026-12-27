@@ -22,3 +22,5 @@ cache/
 *.db
 *.db-wal
 *.db-shm
+/android_build/
+/build/

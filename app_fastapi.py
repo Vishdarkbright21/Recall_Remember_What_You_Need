@@ -162,6 +162,20 @@ def _run_with_user_key(user_key: str, fn: Callable[[], Any]) -> Any:
         return fn()
 
 
+def _run_with_user_key_and_tts_cache(user_id: str, user_key: str, fn: Callable[[], Any]) -> Any:
+    """Run Sarvam call with BYOK key and strict per-user persistent Bulbul WAV cache."""
+    getter = lambda key: ai_cache.get_user_tts(user_id, key)
+    setter = lambda key, model, payload, ttl_sec=30 * 24 * 3600: ai_cache.set_user_tts(
+        user_id, key, model, payload, ttl_sec=ttl_sec
+    )
+    with (
+        ai_cache.disable_global_cache(),
+        ai_cache.use_custom_tts_cache(getter, setter),
+        sarvam_service.use_api_key(user_key, strict=True),
+    ):
+        return fn()
+
+
 def _run_with_user_key_and_cache(
     store: Any,
     user_id: str,
@@ -1712,7 +1726,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         try:
             key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
             return await run_in_threadpool(
-                lambda: _run_with_user_key(
+                lambda: _run_with_user_key_and_tts_cache(
+                    user["user_id"],
                     key,
                     lambda: synthesize_speech(
                         str(body.get("text") or ""),
@@ -1745,8 +1760,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                     key,
                     lambda: grade_spoken_answer(
                         title, content,
+                        str(body.get("question") or ""),
                         str(body.get("answer") or ""),
-                        question=str(body.get("question") or ""),
                         language=str(body.get("language") or "en-IN"),
                         model=body.get("model"),
                     ),
@@ -1806,7 +1821,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
             _cid, title, content = await run_in_threadpool(lambda: _chapter_or_body(user["user_id"], body))
             return await run_in_threadpool(
-                lambda: _run_with_user_key(
+                lambda: _run_with_user_key_and_tts_cache(
+                    user["user_id"],
                     key,
                     lambda: voice_tutor_turn(
                         title, content,

@@ -314,6 +314,9 @@ def voice_tutor_turn(
         if role in ("user", "assistant") and content:
             sanitized_history.append({"role": role, "content": content[:1500]})
 
+    if sanitized_history and sanitized_history[-1]["role"] == "user" and sanitized_history[-1]["content"] == clean_user[:1500]:
+        sanitized_history.pop()
+
     messages: List[Dict[str, str]] = [
         {"role": "system", "content": system_prompt},
         *sanitized_history,

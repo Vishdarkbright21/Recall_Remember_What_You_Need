@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Recall Android (Flet) — UI Prep & Screen Gallery</title>
+  <style>
+    :root, :root[data-theme="light"] {
+      --bg: #faf9f6; --surface: #ffffff; --sidebar: #f3f1ec; --border: #e4e0d7;
+      --ink: #1c1917; --muted: #6b645c; --accent: #0f766e; --accent-soft: #e6f4f1;
+      --amber: #b45309; --amber-soft: #fef3c7; --add-bg: #dcfce7; --add-ink: #166534;
+    }
+    :root[data-theme="sepia"] {
+      --bg: #f4ecd8; --surface: #fbf6e9; --sidebar: #ece1c6; --border: #d9cbb0;
+      --ink: #3c2f1e; --muted: #6e5a42; --accent: #8b5a2b; --accent-soft: rgba(139,90,43,0.12);
+      --amber: #9a5200; --amber-soft: rgba(196,122,18,0.16); --add-bg: rgba(21,128,61,0.16); --add-ink: #14532d;
+    }
+    :root[data-theme="dark"] {
+      --bg: #141412; --surface: #1d1d1a; --sidebar: #181815; --border: #2e2d28;
+      --ink: #f2efe9; --muted: #a39d92; --accent: #2dd4bf; --accent-soft: rgba(45,212,191,0.14);
+      --amber: #fbbf24; --amber-soft: rgba(251,191,36,0.16); --add-bg: rgba(22,163,74,0.2); --add-ink: #86efac;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--ink);
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+    }
+    header {
+      position: sticky; top: 0; z-index: 20;
+      background: var(--surface); border-bottom: 1px solid var(--border);
+      padding: 14px 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .mark {
+      width: 38px; height: 38px; border-radius: 10px; background: var(--accent); color: #fff;
+      display: grid; place-items: center; font-family: Georgia, serif; font-weight: 700; font-size: 20px;
+    }
+    :root[data-theme="dark"] .mark { color: #111; }
+    h1 { margin: 0; font-size: 18px; }
+    .sub { font-size: 12px; color: var(--muted); }
+    .theme-pills { display: flex; gap: 6px; }
+    button {
+      font: inherit; cursor: pointer; border: 1px solid var(--border);
+      background: var(--sidebar); color: var(--ink); padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    }
+    button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    :root[data-theme="dark"] button.active { color: #111; }
+    main { max-width: 1320px; margin: 0 auto; padding: 28px 24px 64px; }
+    .hero { margin-bottom: 28px; }
+    .hero h2 { font-family: "Newsreader", Georgia, serif; font-size: 32px; margin: 0 0 8px; }
+    .hero p { color: var(--muted); margin: 0; max-width: 780px; }
+    .stats { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+    .pill {
+      font-size: 12px; padding: 4px 10px; border-radius: 999px;
+      background: var(--accent-soft); color: var(--accent); font-weight: 600;
+    }
+    .pill.amber { background: var(--amber-soft); color: var(--amber); }
+    .pill.green { background: var(--add-bg); color: var(--add-ink); }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 20px;
+    }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      overflow: hidden; display: flex; flex-direction: column; transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    .card:hover { transform: translateY(-2px); border-color: var(--accent); }
+    .card img {
+      width: 100%; aspect-ratio: 3 / 4; object-fit: cover; display: block; cursor: zoom-in;
+      background: var(--sidebar);
+    }
+    .card-body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 6px; }
+    .card-num { font-size: 11px; font-weight: 700; color: var(--accent); letter-spacing: 0.05em; text-transform: uppercase; }
+    .card-title { font-weight: 700; font-size: 15px; }
+    .card-desc { font-size: 12.5px; color: var(--muted); }
+    section.tokens { margin-top: 40px; }
+    .swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin-top: 12px; }
+    .swatch { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+    .swatch-box { height: 52px; }
+    .swatch-meta { padding: 8px 10px; font-size: 11.5px; }
+    .swatch-meta code { display: block; color: var(--muted); font-size: 11px; }
+    .modal {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.82); display: none;
+      align-items: center; justify-content: center; padding: 24px; z-index: 50;
+    }
+    .modal.open { display: flex; }
+    .modal img { max-width: 95vw; max-height: 92vh; border-radius: 16px; }
+    .modal-close {
+      position: fixed; top: 18px; right: 20px; background: #fff; color: #111; border: none;
+      width: 38px; height: 38px; border-radius: 50%; font-size: 20px; padding: 0;
+    }
+    .checklist {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 14px;
+    }
+    .chk {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; font-size: 12.5px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="mark">R</div>
+      <div>
+        <h1>Recall Android (Flet) — UI Prep Kit</h1>
+        <div class="sub">Full webapp feature parity · 12 Sarvam AI integrations · Material 3</div>
+      </div>
+    </div>
+    <div class="theme-pills" role="group" aria-label="Preview theme">
+      <button class="active" data-t="light">Light</button>
+      <button data-t="sepia">Sepia</button>
+      <button data-t="dark">Dark</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="hero">
+      <h2>8 Production-Ready Android UI Mockups</h2>
+      <p>Every screen, modal, bottom sheet, audio player, AI studio tool, diff viewer, SM-2 flashcard flow, and dark-mode Pomodoro view from the Recall web app — adapted for thumb-friendly Flet Android navigation.</p>
+      <div class="stats">
+        <span class="pill">5-Tab Bottom Navigation</span>
+        <span class="pill green">12 Sarvam AI Integrations</span>
+        <span class="pill amber">PR-Safe Diff + Revert</span>
+        <span class="pill">11 Indian Languages + Hinglish</span>
+        <span class="pill green">Offline-First + Sync Queue</span>
+      </div>
+    </div>
+
+    <div class="grid" id="gallery"></div>
+
+    <section class="tokens">
+      <h2 style="font-family:Georgia,serif;margin-bottom:4px">Design Tokens (Light / Sepia / Dark)</h2>
+      <div class="sub">Toggle themes in the header bar to preview live swatches. Copy-paste Python module: <code>theme_tokens.py</code></div>
+      <div class="swatches" id="swatches"></div>
+    </section>
+
+    <section class="tokens">
+      <h2 style="font-family:Georgia,serif;margin-bottom:4px">100% Webapp Feature Parity Checklist</h2>
+      <div class="checklist">
+        <div class="chk"><strong>Auth & BYOK</strong> — Sign in / Create account, AES-256-GCM key vault, masked key</div>
+        <div class="chk"><strong>Sarvam 105B & Token Factory</strong> — Live model picker across Chat, Quiz, PR, Explain</div>
+        <div class="chk"><strong>Sarvam Prism</strong> — Chapter triage, note auto-tag, PR merge-risk check</div>
+        <div class="chk"><strong>Sarvam Dictate & Saaras STT</strong> — Clean dictation, voice notes, audio upload</div>
+        <div class="chk"><strong>Bulbul TTS</strong> — Chunked Read Aloud, voice picker, 0.8x–1.5x, glossary dict_id</div>
+        <div class="chk"><strong>Translate & Mayura</strong> — Original / Translation / Split, formal, colloquial, code-mixed</div>
+        <div class="chk"><strong>Language ID & Transliterate</strong> — Auto-detect script & Roman ↔ native conversion</div>
+        <div class="chk"><strong>Document AI & Extract</strong> — Smart PDF, Vision Markdown, Doc AI Basic/Advanced</div>
+        <div class="chk"><strong>Voice Tutor & Speak-to-Recall</strong> — Grounded spoken Q&A + spoken answer grading</div>
+        <div class="chk"><strong>Pull Requests & Diff</strong> — SHA-256 safety, Edit Draft, Approve, Reject, Revert</div>
+        <div class="chk"><strong>Quizzes, SM-2 & Revise</strong> — Offline MCQs, SM-2 intervals, mastery & weak topics</div>
+        <div class="chk"><strong>Notes, Timer & MCP</strong> — Pomodoro 25/5/15m, Markdown export, MCP Bearer tokens</div>
+      </div>
+    </section>
+  </main>
+
+  <div class="modal" id="lightbox">
+    <button class="modal-close" id="close-modal" aria-label="Close preview">×</button>
+    <img id="modal-img" src="" alt="Expanded mockup preview" />
+  </div>
+
+  <script>
+    const screens = [
+      { n: "01", img: "images/01_home_dashboard.jpg", title: "Home Dashboard & Mastery", desc: "KPI overview (Progress %, Mastered, Weak, Due), Weak Topics alerts, chapter progress, sync pill, and Create FAB." },
+      { n: "02", img: "images/02_library_collections.jpg", title: "Library & + Create / Import Sheet", desc: "Search, collection filter chips, chapter cards with PR/file/lang badges, and all 6 import actions in a bottom sheet." },
+      { n: "03", img: "images/03_reader_bilingual_tts.jpg", title: "Chapter Reader, Bilingual Split & TTS", desc: "Newsreader heading, pending PR banner, Original/Translation/Split modes, and docked Bulbul v4 Read Aloud bar." },
+      { n: "04", img: "images/04_ai_studio_sheet.jpg", title: "AI Studio Sheet (5 Tabs)", desc: "Token Factory picker, Propose AI Edit PR presets, Translate (23 langs), Explain, Transliterate, and TTS Glossary." },
+      { n: "05", img: "images/05_voice_tutor_stt.jpg", title: "Voice Tutor Agent & Speak-to-Recall", desc: "Grounded multi-turn chat, saaras:v3 mic input, auto-speak Bulbul audio replies, Hinglish mode, and recall grading." },
+      { n: "06", img: "images/06_pull_request_diff.jpg", title: "Pull Requests & Diff Viewer", desc: "SHA-256 verification, monospace unified diff (+/-), Prism Merge Check, Approve & Merge, Edit Draft, Reject, Revert." },
+      { n: "07", img: "images/07_practice_quiz_flashcards.jpg", title: "Quizzes, SM-2 Flashcards & Revise", desc: "Offline-ready study hub with Practice/Flashcards/Revise tabs, SM-2 ratings (Again/Hard/Good/Easy), and MCQ quiz." },
+      { n: "08", img: "images/08_notes_timer_settings.jpg", title: "Notes, Pomodoro & Dark Theme", desc: "Dark theme (#141412 / #2DD4BF), circular Pomodoro (25/5/15m), Notes Log with Dictate/Prism, BYOK & MCP summary." },
+    ];
+
+    const gallery = document.getElementById("gallery");
+    screens.forEach((s) => {
+      const card = document.createElement("article");
+      card.className = "card";
+      card.innerHTML = `<img src="${s.img}" alt="${s.title}" loading="lazy" /><div class="card-body"><div class="card-num">Screen ${s.n}</div><div class="card-title">${s.title}</div><div class="card-desc">${s.desc}</div></div>`;
+      card.querySelector("img").onclick = () => {
+        document.getElementById("modal-img").src = s.img;
+        document.getElementById("lightbox").classList.add("open");
+      };
+      gallery.appendChild(card);
+    });
+
+    const tokenList = ["--bg", "--surface", "--sidebar", "--border", "--ink", "--muted", "--accent", "--amber"];
+    function renderSwatches() {
+      const cs = getComputedStyle(document.documentElement);
+      document.getElementById("swatches").innerHTML = tokenList.map((k) => {
+        const v = cs.getPropertyValue(k).trim();
+        return `<div class="swatch"><div class="swatch-box" style="background:${v}"></div><div class="swatch-meta"><strong>${k}</strong><code>${v}</code></div></div>`;
+      }).join("");
+    }
+    renderSwatches();
+
+    document.querySelectorAll(".theme-pills button").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll(".theme-pills button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        document.documentElement.setAttribute("data-theme", btn.dataset.t);
+        renderSwatches();
+      };
+    });
+
+    document.getElementById("close-modal").onclick = () => document.getElementById("lightbox").classList.remove("open");
+    document.getElementById("lightbox").onclick = (e) => { if (e.target.id === "lightbox") e.target.classList.remove("open"); };
+  </script>
+</body>
+</html>

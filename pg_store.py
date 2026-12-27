@@ -130,6 +130,7 @@ class PostgresRecallStore:
         sql = SCHEMA_PATH.read_text(encoding="utf-8")
         with self.pool.connection() as conn:
             with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(724319551)")
                 cur.execute(sql)
                 self._backfill_unified_library(cur)
             conn.commit()
