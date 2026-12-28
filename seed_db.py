@@ -139,19 +139,31 @@ def main() -> int:
                 if args.reset_only:
                     return 0
 
+            env_name = (os.environ.get("APP_ENV") or os.environ.get("ENV") or os.environ.get("NODE_ENV") or "").strip().lower()
+            seed_demo = (os.environ.get("RECALL_SEED_DEMO") or "").strip().lower() in ("1", "true", "yes", "on")
+            is_prod = env_name in ("prod", "production")
+
             for mig in migrations:
+                if "dummy_users" in mig.name.lower():
+                    if is_prod or not seed_demo:
+                        reason = "production environment" if is_prod else "RECALL_SEED_DEMO=1 not set"
+                        print(f"Skipping {mig.relative_to(ROOT)} ({reason}).")
+                        continue
                 print(f"Applying {mig.relative_to(ROOT)}...")
                 cur.execute(mig.read_text(encoding="utf-8"))
 
-            cur.execute(
-                "SELECT id, email, display_name FROM users WHERE id LIKE %s ORDER BY id",
-                (SEED_USER_PREFIX,),
-            )
-            seeded = cur.fetchall()
-            print(f"\nDone. Seeded demo users present ({len(seeded)}):")
-            for uid, email, name in seeded:
-                print(f"  - {email} ({name}, id={uid})")
-            print("Demo password: RecallDemo@123")
+            if seed_demo and not is_prod:
+                cur.execute(
+                    "SELECT id, email, display_name FROM users WHERE id LIKE %s ORDER BY id",
+                    (SEED_USER_PREFIX,),
+                )
+                seeded = cur.fetchall()
+                print(f"\nDone. Seeded demo users present ({len(seeded)}):")
+                for uid, email, name in seeded:
+                    print(f"  - {email} ({name}, id={uid})")
+                print("Demo password: RecallDemo@123")
+            else:
+                print("\nDone. Demo user seeding skipped.")
     return 0
 
 

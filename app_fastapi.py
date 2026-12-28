@@ -5,7 +5,7 @@ import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
-from urllib.parse import unquote
+from urllib.parse import quote, unquote, urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -30,7 +30,7 @@ from document_ai_service import (
 )
 from env_config import load_env
 from mcp_server import TOOLS as MCP_TOOLS
-from pdf_service import MAX_PDF_BYTES, extract_chapters_from_pdf
+from pdf_service import MAX_PDF_BYTES, extract_chapters_from_pdf, extract_chapters_from_pdf_with_meta
 from pg_store import DEFAULT_SESSION_TTL_SEC, DuplicateEmailError, PostgresRecallStore
 from recall_store import ConflictError, NotFoundError, StoreError
 from remote_mcp import REMOTE_MCP_TOOLS, handle_mcp_request
@@ -293,8 +293,21 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 return {**sess, "auth_type": "cookie"}
         return None
 
+    def _check_auth_csrf_origin(request: Request, *, require_json: bool = True) -> Optional[JSONResponse]:
+        if require_json:
+            ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _error_response(415, "Content-Type must be application/json.", code="unsupported_media_type")
+        origin = (request.headers.get("origin") or request.headers.get("referer") or "").strip()
+        if origin:
+            req_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip().lower()
+            origin_host = (urlparse(origin).netloc or "").strip().lower()
+            if req_host and origin_host and origin_host != req_host:
+                return _error_response(403, "Cross-origin auth request rejected.", code="origin_mismatch")
+        return None
+
     async def require_user(request: Request) -> Dict[str, Any]:
-        ctx = _resolve_session_or_token(request)
+        ctx = await run_in_threadpool(lambda: _resolve_session_or_token(request))
         if not ctx:
             raise HTTPException(status_code=401, detail={"error": "Authentication required.", "code": "unauthorized"})
         uid = ctx["user_id"]
@@ -308,8 +321,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         return ctx
 
     def _shared_sarvam_key() -> str:
-        flag = (os.environ.get("RECALL_ALLOW_SHARED_KEY") or "1").strip().lower()
-        if flag in ("0", "false", "no", "off"):
+        flag = (os.environ.get("RECALL_ALLOW_SHARED_KEY") or "0").strip().lower()
+        if flag not in ("1", "true", "yes", "on"):
             return ""
         return (os.environ.get("SARVAM_API_KEY") or "").strip()
 
@@ -361,8 +374,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
     @app.get("/api/health")
     async def health(request: Request):
         st = get_store()
-        ctx = _resolve_session_or_token(request)
-        key_meta = _effective_api_key_meta(ctx["user_id"] if ctx else None)
+        ctx = await run_in_threadpool(lambda: _resolve_session_or_token(request))
+        key_meta = await run_in_threadpool(lambda: _effective_api_key_meta(ctx["user_id"] if ctx else None))
         db_ok = await run_in_threadpool(st.ping)
         return {
             "ok": db_ok,
@@ -394,17 +407,18 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
 
     @app.get("/api/auth/me")
     async def auth_me(request: Request):
-        ctx = _resolve_session_or_token(request)
+        ctx = await run_in_threadpool(lambda: _resolve_session_or_token(request))
         if not ctx:
+            anon_key_meta = await run_in_threadpool(lambda: _effective_api_key_meta(None))
             return {
                 "auth_required": True,
                 "multi_user": True,
                 "authenticated": False,
                 "user": None,
                 "csrf_token": None,
-                "api_key": _effective_api_key_meta(None),
+                "api_key": anon_key_meta,
             }
-        key_meta = _effective_api_key_meta(ctx["user_id"])
+        key_meta = await run_in_threadpool(lambda: _effective_api_key_meta(ctx["user_id"]))
         return {
             "auth_required": True,
             "multi_user": True,
@@ -420,6 +434,9 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
 
     @app.post("/api/auth/signup")
     async def auth_signup(request: Request):
+        csrf_err = _check_auth_csrf_origin(request, require_json=True)
+        if csrf_err:
+            return csrf_err
         ip = _client_ip(request)
         if not rate_limiter.allow(f"signup:{ip}", SIGNUP_RATE_LIMIT_PER_HOUR, 3600.0):
             return _error_response(429, "Too many signup attempts. Please try again later.")
@@ -433,13 +450,14 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             raw_tok, csrf_tok, _ = await run_in_threadpool(lambda: st.create_session(user["id"]))
         except Exception as exc:
             return _map_exception(exc)
+        key_meta = await run_in_threadpool(lambda: _effective_api_key_meta(user["id"]))
         resp = JSONResponse(
             status_code=201,
             content={
                 "authenticated": True,
                 "user": user,
                 "csrf_token": csrf_tok,
-                "api_key": _effective_api_key_meta(user["id"]),
+                "api_key": key_meta,
             },
         )
         _session_cookie_set(resp, request, raw_tok)
@@ -447,6 +465,9 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
 
     @app.post("/api/auth/login")
     async def auth_login(request: Request):
+        csrf_err = _check_auth_csrf_origin(request, require_json=True)
+        if csrf_err:
+            return csrf_err
         ip = _client_ip(request)
         body = await _json_body(request)
         email = str(body.get("email") or body.get("username") or "").strip().lower()
@@ -473,6 +494,9 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
 
     @app.post("/api/auth/logout")
     async def auth_logout(request: Request):
+        csrf_err = _check_auth_csrf_origin(request, require_json=False)
+        if csrf_err:
+            return csrf_err
         cookie_tok = request.cookies.get(SESSION_COOKIE_NAME) or ""
         if cookie_tok:
             await run_in_threadpool(lambda: get_store().delete_session(cookie_tok))
@@ -827,10 +851,14 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 return _error_response(404, "Stored file content is unavailable.", code="not_found")
             mime = item.get("mimeType") or "application/octet-stream"
             safe_name = library_utils.sanitize_filename(item.get("filename") or "download", "download")
+            ascii_fallback = safe_name.encode("ascii", "ignore").decode("ascii").strip().replace('"', "_")
+            if not ascii_fallback or ascii_fallback.startswith("."):
+                ext = safe_name.rsplit(".", 1)[1].encode("ascii", "ignore").decode("ascii") if "." in safe_name else ""
+                ascii_fallback = f"download.{ext}" if ext else "download"
             is_inline = (not download) and mime in library_utils.ALLOWED_PREVIEW_MIMES
             disp = "inline" if is_inline else "attachment"
             headers: Dict[str, str] = {
-                "Content-Disposition": f'{disp}; filename="{safe_name}"',
+                "Content-Disposition": f"{disp}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(safe_name, safe='')}",
                 "X-Content-Type-Options": "nosniff",
             }
             if is_inline:
@@ -1256,8 +1284,15 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 }
             else:
                 try:
-                    extracted = await run_in_threadpool(lambda: extract_chapters_from_pdf(pdf_bytes, filename=filename, pages_per_chapter=pages_per))
-                    draft_items = [{"title": c.title, "content": c.content, "source_pages": c.source_pages, "source_type": "pdf"} for c in extracted]
+                    pdf_res = await run_in_threadpool(lambda: extract_chapters_from_pdf_with_meta(pdf_bytes, filename=filename, pages_per_chapter=pages_per))
+                    draft_items = [{"title": c.title, "content": c.content, "source_pages": c.source_pages, "source_type": "pdf"} for c in pdf_res["chapters"]]
+                    if pdf_res.get("truncated"):
+                        ocr_meta = {
+                            "truncated": True,
+                            "total_pages": pdf_res["total_pages"],
+                            "processed_pages": pdf_res["processed_pages"],
+                            "warning": pdf_res["warning"],
+                        }
                 except ValueError as pdf_err:
                     if "no selectable text found" not in str(pdf_err).lower():
                         raise
