@@ -83,7 +83,7 @@ DEFAULT_VISION_SYSTEM_PROMPT = (
     "- Preserve EVERY number, data list, formula, and unit exactly — double-check comma-separated numeric lists carefully.\n"
     "- Render any table using valid Markdown table syntax (| col | col |).\n"
     "- Include small print at the bottom/edges (page numbers, paper codes, faint repeating codes, scanner watermarks) in a brief trailing section.\n"
-    "- If any character or word is genuinely illegible, write [illegible] rather than guessing.\n"
+    "- If any character, digit, or math symbol is genuinely illegible, write [illegible] or [?] rather than guessing.\n"
     "- Return ONLY the Markdown transcription with no preamble or commentary."
 )
 
@@ -718,7 +718,12 @@ def extract_with_vision_v2(
         if cached:
             return {**cached, "cached": True, "cache_key": cache_key[:12]}
 
+    total_pdf_pages: Optional[int] = None
     if mime_type == "application/pdf":
+        try:
+            total_pdf_pages = len(PdfReader(io.BytesIO(file_bytes)).pages)
+        except Exception:
+            total_pdf_pages = None
         pages = extract_pdf_pages_for_vision(file_bytes, max_pages=MAX_VISION_PAGES, auto_orient=auto_orient)
         if not any(p["mode"] != "empty" for p in pages):
             raise RuntimeError(
@@ -791,6 +796,14 @@ def extract_with_vision_v2(
     if not body_md:
         raise RuntimeError("No content could be extracted from the uploaded file.")
 
+    import learning_engine
+
+    body_md = learning_engine.append_key_points_section(body_md)
+    page_coverage = learning_engine.check_page_coverage(
+        body_md,
+        expected_pages=total_pdf_pages if total_pdf_pages is not None else total_pages,
+    )
+    formula_flags = learning_engine.check_formula_confidence(body_md)
     title = _derive_markdown_title(first_page_md, safe_name)
     footer_meta = (
         f"---\n\n"
@@ -811,12 +824,14 @@ def extract_with_vision_v2(
         "markdown": full_markdown,
         "pages_read": len(page_sections),
         "page_modes": page_modes,
+        "page_coverage": page_coverage,
+        "formula_flags": formula_flags,
         "result": {"title": title, "markdown": body_md, "pages_read": len(page_sections)},
         "annotations": {},
         "field_annotations": [],
         "avg_confidence": None,
         "source_map": None,
-        "usage": {"pages_total": total_pages, "pages_processed": len(page_sections)},
+        "usage": {"pages_total": total_pdf_pages or total_pages, "pages_processed": len(page_sections)},
         "generated_schema": None,
     }
     ai_cache.set_json(cache_key, "doc-ai/vision-v2", chosen_model, payload, ttl_sec=30 * 24 * 3600)

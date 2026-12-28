@@ -353,6 +353,10 @@
                 This chapter changed after this proposal was created (SHA-256 mismatch). Review carefully before approving.
               </div>
 
+              <div id="pr-coverage-warning" class="stale-warning" hidden></div>
+
+              <div id="pr-formula-warnings" class="pr-formula-warnings" hidden></div>
+
               <div id="pr-draft-editor" class="editor-row" hidden>
                 <label for="pr-draft-textarea" class="field-label">Edit Proposed Draft Before Merging</label>
                 <textarea id="pr-draft-textarea" class="textarea editor-textarea" rows="12"></textarea>
@@ -362,8 +366,17 @@
                 </div>
               </div>
 
-              <div class="diff-table-wrap">
-                <table class="diff-table" id="diff-table"></table>
+              <div class="pr-review-split" id="pr-review-split">
+                <div class="pr-source-pane" id="pr-source-pane" hidden>
+                  <div class="pr-source-head">
+                    <span class="small" id="pr-source-filename">Source file</span>
+                    <a class="link-btn" id="pr-source-open-link" target="_blank" rel="noopener noreferrer">Open original</a>
+                  </div>
+                  <div class="pr-source-body" id="pr-source-body"></div>
+                </div>
+                <div class="diff-table-wrap">
+                  <table class="diff-table" id="diff-table"></table>
+                </div>
               </div>
 
               <div class="pr-card-actions" id="pr-card-actions">
@@ -441,9 +454,13 @@
         <div class="panel-card">
           <div class="panel-card-head">
             <h3>Explain in Your Language</h3>
-            <span class="badge badge-online">sarvam-105b</span>
+            <span class="badge badge-online" id="explain-model-badge">sarvam-105b</span>
           </div>
           <input id="explain-focus-input" class="input" type="text" placeholder="Optional: ask about one concept..." />
+          <label class="muted tiny" style="display:flex;align-items:center;gap:6px;cursor:pointer">
+            <input id="explain-fast-toggle" type="checkbox" />
+            Fast mode (<code>glm5.3-flash</code>)
+          </label>
           <button class="btn btn-secondary btn-block" id="explain-btn" type="button">Explain Chapter</button>
           <div id="explain-output" class="explain-output" hidden></div>
         </div>
@@ -540,7 +557,7 @@
         <div class="panel-card">
           <div class="panel-card-head">
             <h3>Saved Quizzes</h3>
-            <span class="badge badge-offline">Offline</span>
+            <span class="badge badge-offline" title="Saved locally and works without internet">Works offline</span>
           </div>
           <div id="saved-quiz-list" class="saved-list"></div>
         </div>
@@ -550,7 +567,7 @@
         <div class="panel-card">
           <div class="panel-card-head">
             <h3>Notes Log</h3>
-            <span class="badge badge-offline">Offline</span>
+            <span class="badge badge-offline" title="Saved locally and works without internet">Works offline</span>
           </div>
           <div class="inline-controls">
             <select id="note-tag-select" class="select" aria-label="Note tag">
@@ -584,7 +601,7 @@
         <div class="panel-card timer-card">
           <div class="panel-card-head" style="width:100%">
             <h3>Pomodoro Timer</h3>
-            <span class="badge badge-offline">Offline</span>
+            <span class="badge badge-offline" title="Works locally without internet">Works offline</span>
           </div>
           <div class="timer-modes">
             <button class="mode-btn active" data-mode="focus" type="button">Focus 25m</button>
@@ -606,7 +623,7 @@
         <div class="panel-card">
           <div class="panel-card-head">
             <h3>Focus History</h3>
-            <span class="badge badge-offline">Offline</span>
+            <span class="badge badge-offline" title="Saved locally and works without internet">Works offline</span>
           </div>
           <div id="pomodoro-history" class="saved-list"></div>
         </div>

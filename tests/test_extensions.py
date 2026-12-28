@@ -168,6 +168,28 @@ class TestDictateVoiceTutorAndStudio(unittest.TestCase):
         self.assertEqual(len(res["history"]), ext.MAX_HISTORY_TURNS)
         self.assertEqual(res["history"][-1]["role"], "assistant")
 
+    def test_voice_tutor_turn_falls_back_to_text_for_non_tts_language(self):
+        fake_client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=lambda **kwargs: SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="یہ ایک مختصر جواب ہے۔"))]
+                )
+            )
+        )
+        with patch.object(ext, "_make_client", return_value=fake_client), patch.object(ext, "synthesize_speech") as mock_tts:
+            res = ext.voice_tutor_turn(
+                chapter_title="Concurrency",
+                chapter_content="SHA checks stop stale writes.",
+                user_text="How do conflicts happen?",
+                language="ur-IN",
+                synthesize=True,
+            )
+        mock_tts.assert_not_called()
+        self.assertFalse(res["tts_supported"])
+        self.assertNotIn("audio_base64", res)
+        self.assertIn("11 languages", res["tts_notice"])
+        self.assertEqual(res["reply"], "یہ ایک مختصر جواب ہے۔")
+
     def test_studio_validation_and_mcp_registration(self):
         with self.assertRaises(ValueError):
             ext.create_pronunciation_dict("en-IN", {})

@@ -1890,6 +1890,8 @@ window.RecallLibrary = (() => {
         const nextHidden = !ctx.getPrefs().collectionPanelHidden;
         if (!nextHidden && ctx.isMobileViewport?.()) {
           ctx.closeMobileDrawers?.();
+        } else if (!nextHidden && window.matchMedia("(max-width: 1180px)").matches) {
+          ctx.collapseRightPanel?.();
         }
         ctx.getPrefs().collectionPanelHidden = nextHidden;
         ctx.savePrefs();
@@ -1904,6 +1906,9 @@ window.RecallLibrary = (() => {
         ctx.el("sidebar")?.classList.remove("open");
         ctx.el("study-panel")?.classList.remove("open");
         if (target === "library") {
+          if (window.matchMedia("(max-width: 1180px)").matches && !ctx.isMobileViewport?.()) {
+            ctx.collapseRightPanel?.();
+          }
           ctx.getPrefs().collectionPanelHidden = false;
           ctx.savePrefs();
           ctx.setView("reader");

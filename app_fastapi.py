@@ -971,13 +971,60 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         except Exception as exc:
             return _map_exception(exc)
 
+    def _enrich_proposal_review(uid: str, pr: Dict[str, Any]) -> Dict[str, Any]:
+        enriched = dict(pr)
+        proposed = str(enriched.get("proposedContent") or "")
+        expected_pages: Optional[int] = None
+        source_total_pages: Optional[int] = None
+        source = str(enriched.get("source") or "").lower()
+        has_page_headers = bool(re.search(r"^#{1,3}\s+Page\s+\d+\b", proposed, re.IGNORECASE | re.MULTILINE))
+        doc_id = enriched.get("sourceDocumentId")
+        if doc_id:
+            try:
+                st = get_store()
+                if hasattr(st, "get_document"):
+                    doc = st.get_document(uid, str(doc_id))
+                    if doc:
+                        mime = str(doc.get("mimeType") or "")
+                        enriched["sourceDocument"] = {
+                            "id": doc["id"],
+                            "filename": doc.get("filename") or doc.get("title") or "source",
+                            "mimeType": mime,
+                            "url": f"/api/documents/{doc['id']}/content",
+                        }
+                        if mime == "application/pdf" and hasattr(st, "get_document_content"):
+                            import io as _io
+                            from pypdf import PdfReader as _PdfReader
+                            content_res = st.get_document_content(uid, str(doc_id))
+                            if isinstance(content_res, dict):
+                                pdf_bytes = content_res.get("data")
+                            elif isinstance(content_res, tuple):
+                                pdf_bytes = content_res[0]
+                            else:
+                                pdf_bytes = content_res
+                            if pdf_bytes:
+                                source_total_pages = len(_PdfReader(_io.BytesIO(pdf_bytes)).pages)
+                                if source in ("doc-ai-vision", "doc-ai-extract") or has_page_headers:
+                                    expected_pages = source_total_pages
+            except Exception:
+                pass
+        coverage = learning_engine.check_page_coverage(proposed, expected_pages=expected_pages)
+        if source_total_pages is not None and expected_pages is None:
+            coverage["source_total_pages"] = source_total_pages
+            coverage["scoped"] = True
+        enriched["pageCoverage"] = coverage
+        enriched["formulaFlags"] = learning_engine.check_formula_confidence(proposed)
+        enriched["keyPoints"] = learning_engine.extract_key_points_and_formulas(proposed)
+        return enriched
+
     @app.get("/api/reviews/{proposal_id:path}")
     async def api_get_review(proposal_id: str, user: Dict[str, Any] = Depends(require_user)):
         st = get_store()
         if not proposal_id:
             return {"proposals": st.get_book(user["user_id"])["proposals"]}
         try:
-            return await run_in_threadpool(lambda: st.get_proposal(user["user_id"], proposal_id))
+            pr = await run_in_threadpool(lambda: st.get_proposal(user["user_id"], proposal_id))
+            return await run_in_threadpool(lambda: _enrich_proposal_review(user["user_id"], pr))
         except Exception as exc:
             return _map_exception(exc)
 
@@ -1529,6 +1576,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 "language_code": extracted["language_code"],
                 "pages_read": extracted.get("pages_read"),
                 "page_modes": extracted.get("page_modes"),
+                "page_coverage": extracted.get("page_coverage"),
+                "formula_flags": extracted.get("formula_flags"),
                 "avg_confidence": extracted["avg_confidence"],
                 "field_annotations": extracted["field_annotations"],
                 "result": extracted["result"],
@@ -1720,6 +1769,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                         speaker=str(body.get("speaker") or ""),
                         pace=float(body.get("pace") or 1.0),
                         dict_id=str(body.get("dict_id") or ""),
+                        codec=str(body.get("codec") or "mp3"),
                     ),
                 )
             )
@@ -1745,8 +1795,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                     key,
                     lambda: grade_spoken_answer(
                         title, content,
-                        str(body.get("answer") or ""),
-                        question=str(body.get("question") or ""),
+                        str(body.get("question") or ""),
+                        str(body.get("answer") or body.get("spoken_answer") or ""),
                         language=str(body.get("language") or "en-IN"),
                         model=body.get("model"),
                     ),
