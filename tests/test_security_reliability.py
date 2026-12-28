@@ -76,7 +76,7 @@ class TestSecurityReliabilityFixes(unittest.TestCase):
         )
         self.assertEqual(r_origin.status_code, 403)
 
-    def test_shared_sarvam_key_defaults_off_on_signup(self):
+    def test_shared_sarvam_key_enabled_by_default_and_can_be_disabled(self):
         with patch.dict(os.environ, {"SARVAM_API_KEY": "sk_server_only"}, clear=False):
             os.environ.pop("RECALL_ALLOW_SHARED_KEY", None)
             r = self.client.post(
@@ -84,8 +84,17 @@ class TestSecurityReliabilityFixes(unittest.TestCase):
                 json={"email": "new@example.com", "password": "StrongPassword!123"},
             )
             self.assertEqual(r.status_code, 201)
-            self.assertEqual(r.json()["api_key"]["source"], "none")
-            self.assertFalse(r.json()["api_key"]["configured"])
+            self.assertEqual(r.json()["api_key"]["source"], "shared")
+            self.assertTrue(r.json()["api_key"]["configured"])
+
+        with patch.dict(os.environ, {"SARVAM_API_KEY": "sk_server_only", "RECALL_ALLOW_SHARED_KEY": "0"}, clear=False):
+            r_off = self.client.post(
+                "/api/auth/signup",
+                json={"email": "new2@example.com", "password": "StrongPassword!123"},
+            )
+            self.assertEqual(r_off.status_code, 201)
+            self.assertEqual(r_off.json()["api_key"]["source"], "none")
+            self.assertFalse(r_off.json()["api_key"]["configured"])
 
     def test_pdf_truncation_warning_returned_above_max_pages(self):
         writer = PdfWriter()

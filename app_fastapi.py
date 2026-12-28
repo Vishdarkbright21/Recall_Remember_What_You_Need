@@ -321,8 +321,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         return ctx
 
     def _shared_sarvam_key() -> str:
-        flag = (os.environ.get("RECALL_ALLOW_SHARED_KEY") or "0").strip().lower()
-        if flag not in ("1", "true", "yes", "on"):
+        flag = (os.environ.get("RECALL_ALLOW_SHARED_KEY") or "1").strip().lower()
+        if flag in ("0", "false", "no", "off"):
             return ""
         return (os.environ.get("SARVAM_API_KEY") or "").strip()
 
