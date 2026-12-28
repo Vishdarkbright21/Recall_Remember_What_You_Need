@@ -584,6 +584,15 @@ def explain_chapter(title: str, content: str, language: str = "en-IN", focus: st
     return {**result, "cached": False, "cache_key": cache_key[:12]}
 
 
+TTS_CODEC_MIME: Dict[str, str] = {
+    "mp3": "audio/mpeg",
+    "opus": "audio/ogg",
+    "aac": "audio/aac",
+    "wav": "audio/wav",
+    "flac": "audio/flac",
+}
+
+
 def synthesize_speech(
     text: str,
     language: str = "en-IN",
@@ -591,6 +600,7 @@ def synthesize_speech(
     pace: float = 1.0,
     *,
     dict_id: str | None = None,
+    codec: str = "mp3",
     force_refresh: bool = False,
 ) -> Dict[str, Any]:
     lang = SUPPORTED_LANGUAGES.get(language, SUPPORTED_LANGUAGES["en-IN"])
@@ -605,11 +615,14 @@ def synthesize_speech(
     safe_pace = max(0.5, min(float(pace or 1.0), 2.0))
     safe_speaker = speaker if speaker in VALID_SPEAKERS else "default"
     clean_dict_id = (dict_id or "").strip() or None
+    safe_codec = str(codec or "mp3").strip().lower()
+    if safe_codec not in TTS_CODEC_MIME:
+        safe_codec = "mp3"
     cache_key = ai_cache.make_cache_key(
         "tts",
         TTS_MODEL,
         ai_cache.sha256_text(spoken_text),
-        {"language_code": lang["tts_code"], "speaker": safe_speaker, "pace": round(safe_pace, 2), "dict_id": clean_dict_id or ""},
+        {"language_code": lang["tts_code"], "speaker": safe_speaker, "pace": round(safe_pace, 2), "dict_id": clean_dict_id or "", "codec": safe_codec},
     )
     if not force_refresh:
         cached = ai_cache.get_tts(cache_key)
@@ -619,7 +632,7 @@ def synthesize_speech(
         "text": spoken_text,
         "language_code": lang["tts_code"],
         "model": TTS_MODEL,
-        "output_audio_codec": "wav",
+        "output_audio_codec": safe_codec,
         "pace": safe_pace,
         "enable_preprocessing": True,
     }
@@ -633,7 +646,8 @@ def synthesize_speech(
         raise RuntimeError("Sarvam TTS returned no audio.")
     result = {
         "audio_base64": response.audios[0],
-        "mime_type": "audio/wav",
+        "mime_type": TTS_CODEC_MIME[safe_codec],
+        "codec": safe_codec,
         "language_code": lang["tts_code"],
         "speaker": safe_speaker,
         "pace": safe_pace,

@@ -142,7 +142,29 @@ SUPPORTED_LANGUAGES: List[Tuple[str, str]] = [
     ("ml-IN", "Malayalam (മലയാളം)"),
     ("pa-IN", "Punjabi (ਪੰਜਾਬੀ)"),
     ("od-IN", "Odia (ଓଡ଼ିଆ)"),
+    ("as-IN", "Assamese (অসমীয়া)"),
+    ("brx-IN", "Bodo (बड़ो)"),
+    ("doi-IN", "Dogri (डोगरी)"),
+    ("kok-IN", "Konkani (कोंकणी)"),
+    ("ks-IN", "Kashmiri (كٲشُر)"),
+    ("mai-IN", "Maithili (मैथिली)"),
+    ("mni-IN", "Manipuri (ꯃꯩꯇꯩꯂꯣꯟ)"),
+    ("ne-IN", "Nepali (नेपाली)"),
+    ("sa-IN", "Sanskrit (संस्कृतम्)"),
+    ("sat-IN", "Santali (ᱥᱟᱱᱛᱟᱲᱤ)"),
+    ("sd-IN", "Sindhi (سنڌي)"),
+    ("ur-IN", "Urdu (اردو)"),
 ]
+
+TTS_SUPPORTED_CODES = {
+    "en-IN", "hi-IN", "hinglish", "bn-IN", "ta-IN", "te-IN",
+    "mr-IN", "gu-IN", "kn-IN", "ml-IN", "pa-IN", "od-IN",
+}
+
+
+def is_tts_supported(lang_code: str) -> bool:
+    code = (lang_code or "en-IN").strip()
+    return code in TTS_SUPPORTED_CODES
 
 TRANSLATE_STYLES: List[Tuple[str, str]] = [
     ("formal", "Formal (Textbook)"),

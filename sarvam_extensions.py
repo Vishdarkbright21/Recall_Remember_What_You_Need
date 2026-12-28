@@ -335,8 +335,10 @@ def voice_tutor_turn(
     if not reply:
         raise RuntimeError("Voice Tutor returned an empty response.")
 
+    tts_supported = bool(lang.get("tts_supported", False))
+    tts_notice = ""
     audio_payload: Dict[str, Any] = {}
-    if synthesize:
+    if synthesize and tts_supported:
         audio = synthesize_speech(reply, language=language, speaker=speaker, pace=pace, dict_id=dict_id)
         audio_payload = {
             "audio_base64": audio["audio_base64"],
@@ -344,16 +346,22 @@ def voice_tutor_turn(
             "speaker": audio["speaker"],
             "pace": audio["pace"],
         }
+    elif synthesize and not tts_supported:
+        tts_notice = f"{lang['label']} supports text replies and translation; Read Aloud (Bulbul TTS) is available for 11 languages."
 
     updated_history = [*sanitized_history, {"role": "user", "content": clean_user}, {"role": "assistant", "content": reply}][-MAX_HISTORY_TURNS:]
-    return {
+    result: Dict[str, Any] = {
         "reply": reply,
         "history": updated_history,
         "model": chosen_model,
         "language": language,
         "language_label": lang["label"],
+        "tts_supported": tts_supported,
         **audio_payload,
     }
+    if tts_notice:
+        result["tts_notice"] = tts_notice
+    return result
 
 
 def list_pronunciation_dicts() -> Dict[str, Any]:

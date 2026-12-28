@@ -535,11 +535,19 @@ class RecallClient:
         speaker: str = "",
         pace: float = 1.0,
         dict_id: str = "",
+        codec: str = "mp3",
     ) -> Dict[str, Any]:
         return self._request(
             "POST",
             "/api/ai/tts",
-            json={"text": text, "language": language, "speaker": speaker, "pace": pace, "dict_id": dict_id},
+            json={
+                "text": text,
+                "language": language,
+                "speaker": speaker,
+                "pace": pace,
+                "dict_id": dict_id,
+                "codec": codec,
+            },
         )
 
     def get_tts_chunks(self, text: str) -> Dict[str, Any]:

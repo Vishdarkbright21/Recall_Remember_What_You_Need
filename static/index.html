@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#0F766E" />
   <title>Recall — Learn it. Understand it. Remember it.</title>
   <link rel="manifest" href="/manifest.webmanifest" />
@@ -13,10 +13,11 @@
     <aside class="sidebar" id="sidebar">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">R</div>
-        <div>
+        <div class="brand-text">
           <div class="brand-name">Recall</div>
           <div class="brand-sub">Learn · Practice · Remember</div>
         </div>
+        <button class="icon-btn mobile-only drawer-close-btn" id="close-sidebar-btn" type="button" aria-label="Close sidebar">×</button>
       </div>
 
       <div class="status-pill" id="connection-status" title="Reading, search, themes, notes, timer and saved quizzes work offline. Sarvam AI requires internet.">
@@ -154,19 +155,26 @@
       </div>
     </aside>
 
+    <div id="mobile-backdrop" class="mobile-backdrop" hidden></div>
+
     <main class="main-pane">
       <header class="topbar">
         <div class="topbar-left">
-          <button class="icon-btn mobile-only" id="menu-toggle" type="button" aria-label="Toggle sidebar">☰</button>
+          <button class="icon-btn mobile-only panel-toggle-btn" id="menu-toggle" type="button" aria-label="Open menu" aria-pressed="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+          </button>
           <button class="icon-btn desktop-only panel-toggle-btn" id="toggle-left-sidebar-btn" type="button" title="Collapse or expand left sidebar (Ctrl+B)" aria-label="Toggle left sidebar" aria-pressed="false">◧</button>
-          <button class="icon-btn panel-toggle-btn" id="toggle-collection-panel-btn" type="button" title="Show or hide collection list" aria-label="Toggle collection list" aria-pressed="false" hidden>☰</button>
+          <button class="icon-btn panel-toggle-btn" id="toggle-collection-panel-btn" type="button" title="Show or hide collection chapters" aria-label="Toggle collection chapters" aria-pressed="false" hidden>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="9" y1="7" x2="16" y2="7"/><line x1="9" y1="11" x2="14" y2="11"/></svg>
+          </button>
           <div class="breadcrumb">
-            <span class="muted" id="breadcrumb-prefix">Library</span>
-            <span class="muted">/</span>
-            <span class="muted" id="breadcrumb-collection" hidden></span>
-            <span class="muted" id="breadcrumb-collection-sep" hidden>/</span>
+            <span class="muted breadcrumb-prefix" id="breadcrumb-prefix">Library</span>
+            <span class="muted breadcrumb-sep">/</span>
+            <span class="muted breadcrumb-col" id="breadcrumb-collection" hidden></span>
+            <span class="muted breadcrumb-col" id="breadcrumb-collection-sep" hidden>/</span>
             <span id="topbar-title" class="topbar-title">My Library</span>
           </div>
+          <button class="icon-btn mobile-only panel-toggle-btn" id="mobile-study-toggle" type="button" title="Open AI, Voice, Quiz, Notes & Timer" aria-label="Open study panel" aria-pressed="false">◨</button>
         </div>
         <div class="topbar-right">
           <select id="language-select" class="select" aria-label="Study language"></select>
@@ -345,6 +353,10 @@
                 This chapter changed after this proposal was created (SHA-256 mismatch). Review carefully before approving.
               </div>
 
+              <div id="pr-coverage-warning" class="stale-warning" hidden></div>
+
+              <div id="pr-formula-warnings" class="pr-formula-warnings" hidden></div>
+
               <div id="pr-draft-editor" class="editor-row" hidden>
                 <label for="pr-draft-textarea" class="field-label">Edit Proposed Draft Before Merging</label>
                 <textarea id="pr-draft-textarea" class="textarea editor-textarea" rows="12"></textarea>
@@ -354,8 +366,17 @@
                 </div>
               </div>
 
-              <div class="diff-table-wrap">
-                <table class="diff-table" id="diff-table"></table>
+              <div class="pr-review-split" id="pr-review-split">
+                <div class="pr-source-pane" id="pr-source-pane" hidden>
+                  <div class="pr-source-head">
+                    <span class="small" id="pr-source-filename">Source file</span>
+                    <a class="link-btn" id="pr-source-open-link" target="_blank" rel="noopener noreferrer">Open original</a>
+                  </div>
+                  <div class="pr-source-body" id="pr-source-body"></div>
+                </div>
+                <div class="diff-table-wrap">
+                  <table class="diff-table" id="diff-table"></table>
+                </div>
               </div>
 
               <div class="pr-card-actions" id="pr-card-actions">
@@ -375,13 +396,16 @@
       </div>
     </main>
 
-    <aside class="study-panel">
-      <div class="tabs tabs-5" role="tablist">
-        <button class="tab active" data-tab="ai" role="tab" type="button">AI</button>
-        <button class="tab" data-tab="voice" role="tab" type="button">Voice</button>
-        <button class="tab" data-tab="quiz" role="tab" type="button">Quiz</button>
-        <button class="tab" data-tab="notes" role="tab" type="button">Notes</button>
-        <button class="tab" data-tab="timer" role="tab" type="button">Timer</button>
+    <aside class="study-panel" id="study-panel">
+      <div class="study-panel-head">
+        <div class="tabs tabs-5" role="tablist">
+          <button class="tab active" data-tab="ai" role="tab" type="button">AI</button>
+          <button class="tab" data-tab="voice" role="tab" type="button">Voice</button>
+          <button class="tab" data-tab="quiz" role="tab" type="button">Quiz</button>
+          <button class="tab" data-tab="notes" role="tab" type="button">Notes</button>
+          <button class="tab" data-tab="timer" role="tab" type="button">Timer</button>
+        </div>
+        <button class="icon-btn mobile-only drawer-close-btn study-close-btn" id="close-study-panel-btn" type="button" aria-label="Close study panel">×</button>
       </div>
 
       <div class="tab-pane active" id="tab-ai">
@@ -430,9 +454,13 @@
         <div class="panel-card">
           <div class="panel-card-head">
             <h3>Explain in Your Language</h3>
-            <span class="badge badge-online">sarvam-105b</span>
+            <span class="badge badge-online" id="explain-model-badge">sarvam-105b</span>
           </div>
           <input id="explain-focus-input" class="input" type="text" placeholder="Optional: ask about one concept..." />
+          <label class="muted tiny" style="display:flex;align-items:center;gap:6px;cursor:pointer">
+            <input id="explain-fast-toggle" type="checkbox" />
+            Fast mode (<code>glm5.3-flash</code>)
+          </label>
           <button class="btn btn-secondary btn-block" id="explain-btn" type="button">Explain Chapter</button>
           <div id="explain-output" class="explain-output" hidden></div>
         </div>
@@ -529,7 +557,7 @@
         <div class="panel-card">
           <div class="panel-card-head">
             <h3>Saved Quizzes</h3>
-            <span class="badge badge-offline">Offline</span>
+            <span class="badge badge-offline" title="Saved locally and works without internet">Works offline</span>
           </div>
           <div id="saved-quiz-list" class="saved-list"></div>
         </div>
@@ -539,7 +567,7 @@
         <div class="panel-card">
           <div class="panel-card-head">
             <h3>Notes Log</h3>
-            <span class="badge badge-offline">Offline</span>
+            <span class="badge badge-offline" title="Saved locally and works without internet">Works offline</span>
           </div>
           <div class="inline-controls">
             <select id="note-tag-select" class="select" aria-label="Note tag">
@@ -573,7 +601,7 @@
         <div class="panel-card timer-card">
           <div class="panel-card-head" style="width:100%">
             <h3>Pomodoro Timer</h3>
-            <span class="badge badge-offline">Offline</span>
+            <span class="badge badge-offline" title="Works locally without internet">Works offline</span>
           </div>
           <div class="timer-modes">
             <button class="mode-btn active" data-mode="focus" type="button">Focus 25m</button>
@@ -595,7 +623,7 @@
         <div class="panel-card">
           <div class="panel-card-head">
             <h3>Focus History</h3>
-            <span class="badge badge-offline">Offline</span>
+            <span class="badge badge-offline" title="Saved locally and works without internet">Works offline</span>
           </div>
           <div id="pomodoro-history" class="saved-list"></div>
         </div>

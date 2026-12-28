@@ -71,7 +71,7 @@ def _page_range_label(start: int, end: int) -> str:
     return f"p. {start}" if start == end else f"pp. {start}–{end}"
 
 
-def extract_chapters_from_pdf(data: bytes, filename: str = "document.pdf", pages_per_chapter: int = 3) -> List[ChapterDraft]:
+def extract_chapters_from_pdf_with_meta(data: bytes, filename: str = "document.pdf", pages_per_chapter: int = 3) -> dict:
     if not data:
         raise ValueError("Uploaded PDF is empty.")
     if len(data) > MAX_PDF_BYTES:
@@ -89,7 +89,9 @@ def extract_chapters_from_pdf(data: bytes, filename: str = "document.pdf", pages
     if reader.is_encrypted:
         raise ValueError("Encrypted PDFs are not supported. Remove password protection and retry.")
 
-    total_pages = min(len(reader.pages), MAX_PAGES)
+    raw_total_pages = len(reader.pages)
+    total_pages = min(raw_total_pages, MAX_PAGES)
+    truncated = raw_total_pages > MAX_PAGES
     pages: list[tuple[int, str]] = []
     for idx in range(total_pages):
         raw = reader.pages[idx].extract_text() or ""
@@ -137,4 +139,20 @@ def extract_chapters_from_pdf(data: bytes, filename: str = "document.pdf", pages
         bucket_pages.append((page_num, page_text))
 
     flush_bucket()
-    return chapters
+    warning = (
+        f"PDF has {raw_total_pages} pages; only the first {MAX_PAGES} pages were imported "
+        f"({raw_total_pages - MAX_PAGES} page(s) skipped). Split the PDF to import the remaining pages."
+        if truncated
+        else ""
+    )
+    return {
+        "chapters": chapters,
+        "total_pages": raw_total_pages,
+        "processed_pages": total_pages,
+        "truncated": truncated,
+        "warning": warning,
+    }
+
+
+def extract_chapters_from_pdf(data: bytes, filename: str = "document.pdf", pages_per_chapter: int = 3) -> List[ChapterDraft]:
+    return extract_chapters_from_pdf_with_meta(data, filename=filename, pages_per_chapter=pages_per_chapter)["chapters"]

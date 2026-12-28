@@ -12,6 +12,24 @@ test("inline code protects asterisks from italic parsing", () => {
   assert.match(html, /<em>real<\/em>/);
 });
 
+test("bold and italic handle inner multiplication asterisks without crossing tags", () => {
+  const { html } = md.renderMarkdownWithToc(
+    "**F = m * a** and **v = u + a * t** with ***E = m * c^2***, **bold *note* text**, **a** and **b**, **`x` * y**."
+  );
+  assert.match(html, /<strong>F = m \* a<\/strong>/);
+  assert.match(html, /<strong>v = u \+ a \* t<\/strong>/);
+  assert.match(html, /<strong><em>E = m \* c\^2<\/em><\/strong>/);
+  assert.match(html, /<strong>bold <em>note<\/em> text<\/strong>/);
+  assert.match(html, /<strong>a<\/strong> and <strong>b<\/strong>/);
+  assert.match(html, /<strong><code>x<\/code> \* y<\/strong>/);
+  assert.doesNotMatch(html, /\*\*/);
+
+  const plain = md.renderMarkdownWithToc("Compute 2 * 3 * 4 and leave **unclosed alone and *F = m * a*.");
+  assert.match(plain.html, /Compute 2 \* 3 \* 4/);
+  assert.match(plain.html, /\*\*unclosed alone/);
+  assert.match(plain.html, /<em>F = m \* a<\/em>/);
+});
+
 test("markdown blocks raw html and javascript urls", () => {
   const { html } = md.renderMarkdownWithToc(
     '<script>alert(1)</script> [click](javascript:alert(1)) ![x](data:text/html;base64,abc) [ok](https://example.com)'

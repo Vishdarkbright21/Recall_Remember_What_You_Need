@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Dict, List
 
 import flet as ft
 
+from flet_loaders import busy_filled_button, busy_outlined_button, loading_bar, skeleton_cards, status_banner
 from recall_client import RecallAPIError
 from theme_tokens import (
     FONT_MONO,
@@ -221,28 +222,25 @@ def build_topics_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control:
         if app.topics_busy:
             return
         app.topics_busy = True
+        app.topics_status = "Extracting topics with Sarvam AI…" if use_ai else "Parsing chapter structure locally…"
         app.render()
 
         def worker() -> None:
             try:
                 app.client.extract_structure(cid, use_ai=use_ai, model=app.selected_ai_model)
                 app.chapter_learning = app.client.get_chapter_learning(cid)
-                app.load_workspace()
+                app.refresh_library()
                 app.toast("Topics extracted!")
             except RecallAPIError as exc:
                 app.toast(exc.message, is_error=True)
             app.topics_busy = False
+            app.topics_status = ""
             app.render()
 
         threading.Thread(target=worker, daemon=True).start()
 
     def approve_all(_: Any) -> None:
-        try:
-            app.client.approve_topics(cid)
-            refresh_learning()
-            app.toast("All topics approved!")
-        except RecallAPIError as exc:
-            app.toast(exc.message, is_error=True)
+        app._run_bg("topics_approve", lambda: (app.client.approve_topics(cid), refresh_learning()), toast_ok="All topics approved!")
 
     def add_topic_dialog(_: Any) -> None:
         code_f = app._tf(label="Code (optional)", hint_text="e.g. Q1(a)")
@@ -253,22 +251,37 @@ def build_topics_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control:
             dense=True,
             options=[ft.dropdown.Option(k) for k in ("topic", "question", "subquestion", "concept", "formula")],
         )
+        status_t = ft.Text("", size=11, color=app.p.danger)
+        add_btn = ft.FilledButton("Add", bgcolor=app.p.accent, color=app._on_primary())
 
         def save(_: Any) -> None:
-            if not (label_f.value or "").strip():
+            lbl = (label_f.value or "").strip()
+            if not lbl:
                 return
-            try:
-                app.client.create_topic(cid, {"code": code_f.value or "", "label": label_f.value or "", "kind": kind_dd.value or "topic"})
-                app.page.pop_dialog()
-                refresh_learning()
-                app.toast("Topic added")
-            except RecallAPIError as exc:
-                app.toast(exc.message, is_error=True)
+            add_btn.disabled = True
+            status_t.value = "Adding topic…"
+            status_t.color = app.p.muted
+            app.page.update()
 
+            def _do() -> None:
+                try:
+                    app.client.create_topic(cid, {"code": code_f.value or "", "label": lbl, "kind": kind_dd.value or "topic"})
+                    app.page.pop_dialog()
+                    refresh_learning()
+                    app.toast("Topic added")
+                except RecallAPIError as exc:
+                    status_t.value = exc.message
+                    status_t.color = app.p.danger
+                    add_btn.disabled = False
+                    app.page.update()
+
+            threading.Thread(target=_do, daemon=True).start()
+
+        add_btn.on_click = save
         dlg = ft.AlertDialog(
             title=ft.Text("Add Topic"),
-            content=ft.Column([code_f, label_f, kind_dd], tight=True, spacing=8, width=300),
-            actions=[ft.TextButton("Cancel", on_click=lambda _: app.page.pop_dialog()), ft.FilledButton("Add", bgcolor=app.p.accent, color=app._on_primary(), on_click=save)],
+            content=ft.Column([code_f, label_f, kind_dd, status_t], tight=True, spacing=8, width=300),
+            actions=[ft.TextButton("Cancel", on_click=lambda _: app.page.pop_dialog()), add_btn],
         )
         app.page.show_dialog(dlg)
 
@@ -276,35 +289,45 @@ def build_topics_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control:
         tid = str(t.get("id") or "")
         label_f = app._tf(label="Label", value=str(t.get("label") or t.get("title") or ""))
         code_f = app._tf(label="Code", value=str(t.get("code") or ""))
+        status_t = ft.Text("", size=11, color=app.p.danger)
+        save_btn = ft.FilledButton("Save", bgcolor=app.p.accent, color=app._on_primary())
 
         def save(_: Any) -> None:
-            try:
-                app.client.update_topic(tid, {"label": label_f.value or "", "code": code_f.value or ""})
-                app.page.pop_dialog()
-                refresh_learning()
-                app.toast("Topic updated")
-            except RecallAPIError as exc:
-                app.toast(exc.message, is_error=True)
+            save_btn.disabled = True
+            status_t.value = "Saving…"
+            status_t.color = app.p.muted
+            app.page.update()
 
+            def _do() -> None:
+                try:
+                    app.client.update_topic(tid, {"label": label_f.value or "", "code": code_f.value or ""})
+                    app.page.pop_dialog()
+                    refresh_learning()
+                    app.toast("Topic updated")
+                except RecallAPIError as exc:
+                    status_t.value = exc.message
+                    status_t.color = app.p.danger
+                    save_btn.disabled = False
+                    app.page.update()
+
+            threading.Thread(target=_do, daemon=True).start()
+
+        save_btn.on_click = save
         dlg = ft.AlertDialog(
             title=ft.Text("Edit Topic"),
-            content=ft.Column([code_f, label_f], tight=True, spacing=8, width=300),
-            actions=[ft.TextButton("Cancel", on_click=lambda _: app.page.pop_dialog()), ft.FilledButton("Save", bgcolor=app.p.accent, color=app._on_primary(), on_click=save)],
+            content=ft.Column([code_f, label_f, status_t], tight=True, spacing=8, width=300),
+            actions=[ft.TextButton("Cancel", on_click=lambda _: app.page.pop_dialog()), save_btn],
         )
         app.page.show_dialog(dlg)
 
     def del_topic(tid: str) -> None:
-        try:
-            app.client.delete_topic(tid)
-            refresh_learning()
-            app.toast("Topic deleted")
-        except RecallAPIError as exc:
-            app.toast(exc.message, is_error=True)
+        app._run_bg(f"topic_del:{tid}", lambda: (app.client.delete_topic(tid), refresh_learning()), toast_ok="Topic deleted")
 
     def open_pack(t: Dict[str, Any], generate: bool = False) -> None:
         tid = str(t.get("id") or "")
         tlabel = str(t.get("label") or t.get("title") or "Topic")
         app.topics_busy = True
+        app.topics_status = f"Generating learning pack for {tlabel[:28]}…" if generate else f"Loading pack for {tlabel[:28]}…"
         app.render()
 
         def worker() -> None:
@@ -312,6 +335,8 @@ def build_topics_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control:
                 res = app.client.generate_topic_pack(tid, language=app.studio_lang or "en-IN", model=app.selected_ai_model) if generate else app.client.get_topic_pack(tid, language=app.studio_lang or "en-IN")
                 pack = res.get("pack") if "pack" in res else res
                 if not pack:
+                    app.topics_status = f"Generating learning pack for {tlabel[:28]}…"
+                    app.render()
                     res = app.client.generate_topic_pack(tid, language=app.studio_lang or "en-IN", model=app.selected_ai_model)
                     pack = res
                 mat = pack.get("material") if isinstance(pack, dict) and pack.get("material") else pack
@@ -320,19 +345,18 @@ def build_topics_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control:
             except RecallAPIError as exc:
                 app.toast(exc.message, is_error=True)
             app.topics_busy = False
+            app.topics_status = ""
             app.render()
 
         threading.Thread(target=worker, daemon=True).start()
 
     def export_pack(_: Any) -> None:
-        try:
+        def _do() -> None:
             res = app.client.export_study_pack(cid)
             app.active_topic_pack_title = str(res.get("filename") or "study-pack.md")
             app.active_topic_pack_md = str(res.get("markdown") or "")
-            app.render()
-            app.toast("Study pack exported!")
-        except RecallAPIError as exc:
-            app.toast(exc.message, is_error=True)
+
+        app._run_bg("topics_export", _do, toast_ok="Study pack exported!")
 
     header = ft.Container(
         bgcolor=app.p.surface,
@@ -367,8 +391,11 @@ def build_topics_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control:
         )
     ]
 
-    if app.topics_busy:
-        items.append(app._card(ft.Row([ft.ProgressRing(width=16, height=16, stroke_width=2), ft.Text("Working...", size=12, color=app.p.muted)], spacing=8)))
+    if app.topics_busy or app.is_busy("topics_export") or app.is_busy("topics_approve"):
+        label = app.topics_status or ("Exporting study pack…" if app.is_busy("topics_export") else "Approving topics…")
+        items.append(status_banner(label, app.p))
+    if app.is_busy("open_topics") and not topics:
+        items.extend(skeleton_cards(app.p, count=3))
 
     if warnings:
         items.append(
@@ -478,6 +505,7 @@ def build_documents_view(app: "RecallFletApp") -> ft.Control:
         if not (url_f.value or "").strip():
             return
         app.doc_busy = True
+        app.doc_status = "Fetching & importing link…"
         app.render()
 
         def worker() -> None:
@@ -488,6 +516,7 @@ def build_documents_view(app: "RecallFletApp") -> ft.Control:
             except RecallAPIError as exc:
                 app.toast(exc.message, is_error=True)
             app.doc_busy = False
+            app.doc_status = ""
             app.render()
 
         threading.Thread(target=worker, daemon=True).start()
@@ -496,11 +525,14 @@ def build_documents_view(app: "RecallFletApp") -> ft.Control:
         doc_id = str(doc.get("id") or "")
         filename = str(doc.get("filename") or doc.get("title") or "document.pdf")
         app.doc_busy = True
+        app.doc_status = f"Downloading {filename[:28]}…"
         app.render()
 
         def worker() -> None:
             try:
                 raw = app.client.get_document_content(doc_id)
+                app.doc_status = "Running Vision OCR → PRs…" if engine == "vision" else "Parsing PDF chapters → PRs…"
+                app.render()
                 if engine == "vision":
                     res = app.client.doc_ai_extract(
                         filename,
@@ -517,24 +549,36 @@ def build_documents_view(app: "RecallFletApp") -> ft.Control:
                         mode="review",
                         attach_source=False,
                     )
-                app.load_workspace()
+                app.refresh_reviews()
                 count = int(res.get("proposal_count") or len(res.get("proposals") or []) or 1)
-                app.toast(f"Created {count} PR(s) — open Study → PRs to review & merge!")
+                warn = str(res.get("warning") or "").strip()
+                msg = f"Created {count} PR(s) — open Study → PRs to review & merge!"
+                if warn:
+                    msg = f"{msg} ({warn})"
+                app.toast(msg)
             except RecallAPIError as exc:
                 app.toast(exc.message, is_error=True)
             app.doc_busy = False
+            app.doc_status = ""
             app.render()
 
         threading.Thread(target=worker, daemon=True).start()
 
     def del_doc(doc_id: str) -> None:
-        try:
-            app.client.delete_document(doc_id)
-            app.documents = app.client.list_documents()
-            app.render()
-            app.toast("Document deleted")
-        except RecallAPIError as exc:
-            app.toast(exc.message, is_error=True)
+        prev = list(app.documents)
+        app.documents = [d for d in app.documents if str(d.get("id") or "") != doc_id]
+        app.render()
+        app.toast("Document deleted")
+
+        def worker() -> None:
+            try:
+                app.client.delete_document(doc_id)
+            except RecallAPIError as exc:
+                app.documents = prev
+                app.toast(exc.message, is_error=True)
+                app.render()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     pending_prs = sum(1 for r in app.reviews if str(r.get("status") or "").lower() == "pending")
     header = ft.Container(
@@ -555,7 +599,9 @@ def build_documents_view(app: "RecallFletApp") -> ft.Control:
 
     items: List[ft.Control] = []
     if app.doc_busy:
-        items.append(app._card(ft.Row([ft.ProgressRing(width=16, height=16, stroke_width=2), ft.Text("Processing file...", size=12, color=app.p.muted)], spacing=8)))
+        items.append(status_banner(app.doc_status or "Processing file…", app.p))
+    elif app.is_busy("open_docs") and not app.documents:
+        items.extend(skeleton_cards(app.p, count=3))
 
     items.append(
         app._card(
@@ -664,22 +710,27 @@ def build_attachments_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Contr
         app.render()
 
     def attach(doc_id: str) -> None:
-        try:
+        def _do() -> None:
             app.client.attach_documents(cid, [doc_id])
             app.chapter_attachments = app.client.list_chapter_attachments(cid)
-            app.render()
-            app.toast("Attached to chapter")
-        except RecallAPIError as exc:
-            app.toast(exc.message, is_error=True)
+
+        app._run_bg(f"att:{doc_id}", _do, toast_ok="Attached to chapter")
 
     def detach(att_id: str) -> None:
-        try:
-            app.client.remove_chapter_attachment(cid, att_id)
-            app.chapter_attachments = app.client.list_chapter_attachments(cid)
-            app.render()
-            app.toast("Attachment removed")
-        except RecallAPIError as exc:
-            app.toast(exc.message, is_error=True)
+        prev = list(app.chapter_attachments)
+        app.chapter_attachments = [a for a in app.chapter_attachments if str(a.get("id") or "") != att_id]
+        app.render()
+        app.toast("Attachment removed")
+
+        def worker() -> None:
+            try:
+                app.client.remove_chapter_attachment(cid, att_id)
+            except RecallAPIError as exc:
+                app.chapter_attachments = prev
+                app.toast(exc.message, is_error=True)
+                app.render()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     header = ft.Container(
         bgcolor=app.p.surface,

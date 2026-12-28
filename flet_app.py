@@ -7,6 +7,7 @@ Run against your local server (`uvicorn app_fastapi:app --host 127.0.0.1 --port 
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -35,6 +36,15 @@ from flet_extra_views import (
     build_attachments_view,
     build_documents_view,
     build_topics_view,
+)
+from flet_loaders import (
+    busy_filled_button,
+    busy_outlined_button,
+    busy_ring,
+    loading_bar,
+    skeleton_cards,
+    skeleton_reader,
+    status_banner,
 )
 from flet_mobile import (
     MAX_MOBILE_UPLOAD_BYTES,
@@ -69,6 +79,7 @@ from theme_tokens import (
     RecallPalette,
     apply_theme,
     get_palette,
+    is_tts_supported,
 )
 
 DEFAULT_SERVER = "http://127.0.0.1:8000"
@@ -240,6 +251,8 @@ class RecallFletApp:
         self.pr_prism_result: str = ""
         self.pr_editing: bool = False
         self.expanded_pr_groups: set[str] = set()
+        self.pr_source_preview_bytes: Dict[str, bytes] = {}
+        self.explain_fast: bool = False
 
         # Workspace data
         self.book: Dict[str, Any] = {}
@@ -279,6 +292,10 @@ class RecallFletApp:
         self.last_tts_bytes: Optional[bytes] = None
         self.last_tts_text: str = ""
         self.last_tts_lang: str = "en-IN"
+        self.tts_chunks: List[str] = []
+        self.tts_chunk_index: int = 0
+        self._tts_auto_advance: bool = False
+        self._tts_prefetch_inflight: set[str] = set()
 
         # More tools state
         self.math_input: str = ""
@@ -289,6 +306,17 @@ class RecallFletApp:
         self.pomo_focus_min: int = 25
         self.pomo_break_min: int = 5
         self.pomo_long_min: int = 15
+
+        # Loader & background action state
+        self._busy_keys: set[str] = set()
+        self.workspace_loading: bool = False
+        self.tts_loading: bool = False
+        self.tts_loading_label: str = ""
+        self.pr_merge_done: int = 0
+        self.pr_merge_total: int = 0
+        self.pr_merge_label: str = ""
+        self.topics_status: str = ""
+        self.doc_status: str = ""
 
         # Pomodoro state
         self.timer_seconds = 25 * 60
@@ -369,6 +397,7 @@ class RecallFletApp:
         self.recording_target = ""
         self.tts_playing = False
         self.tts_active_label = ""
+        self._tts_auto_advance = False
         if hasattr(self.page, "run_task"):
             async def _cleanup() -> None:
                 await stop_and_release_audio(self.page, old_player, old_tts_path)
@@ -425,11 +454,26 @@ class RecallFletApp:
         self.due_flashcards = []
         self.fc_index = 0
         self.fc_flipped = False
+        self._busy_keys.clear()
+        self.workspace_loading = False
+        self.tts_loading = False
+        self.tts_loading_label = ""
+        self.pr_merge_done = 0
+        self.pr_merge_total = 0
+        self.pr_merge_label = ""
+        self.topics_status = ""
+        self.doc_status = ""
         self.active_pr = None
         self.pr_prism_busy = False
         self.pr_prism_result = ""
         self.pr_editing = False
         self.expanded_pr_groups.clear()
+        self.pr_source_preview_bytes.clear()
+        self.explain_fast = False
+        self.tts_chunks = []
+        self.tts_chunk_index = 0
+        self._tts_auto_advance = False
+        self._tts_prefetch_inflight.clear()
         self._release_media_async()
         self.tutor_messages = []
         self.tutor_chapter_id = ""
@@ -564,16 +608,120 @@ class RecallFletApp:
             on_submit=on_submit,
         )
 
-    def load_workspace(self) -> None:
+    def is_busy(self, key: str) -> bool:
+        return key in self._busy_keys
+
+    def _run_bg(
+        self,
+        key: str,
+        fn: Callable[[], Any],
+        toast_ok: Optional[str] = None,
+    ) -> None:
+        if key in self._busy_keys:
+            return
+        self._busy_keys.add(key)
+        self.render()
+
+        def worker() -> None:
+            try:
+                fn()
+                if toast_ok:
+                    self.toast(toast_ok)
+            except RecallAPIError as exc:
+                self.toast(exc.message, is_error=True)
+            finally:
+                self._busy_keys.discard(key)
+            self.render()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _sync_tutor_chapter(self) -> None:
+        valid_ids = {str(c.get("id")) for c in self.chapters if c.get("id")}
+        if self.tutor_chapter_id not in valid_ids:
+            self.tutor_chapter_id = str(self.chapters[0].get("id") or "") if self.chapters else ""
+
+    def refresh_library(self) -> None:
         try:
-            self.health_info = self.client.health()
             self.book = self.client.get_book()
             self.chapters = _flatten_chapters(self.book)
+            self._sync_tutor_chapter()
+        except RecallAPIError:
+            pass
+        try:
+            self.dashboard = self.client.get_dashboard()
+        except RecallAPIError:
+            pass
+
+    def refresh_notes(self) -> None:
+        try:
             self.notes = self.client.get_notes()
-            self.quizzes = self.client.get_quizzes()
+        except RecallAPIError:
+            pass
+
+    def refresh_reviews(self) -> None:
+        try:
             self.reviews = self.client.get_reviews()
-            self.api_key_meta = self.client.get_api_key_meta()
-            for attr, fn in (
+        except RecallAPIError:
+            pass
+        try:
+            self.dashboard = self.client.get_dashboard()
+        except RecallAPIError:
+            pass
+
+    def refresh_quizzes(self) -> None:
+        for attr, fn in (
+            ("quizzes", self.client.get_quizzes),
+            ("assessments", self.client.list_assessments),
+            ("dashboard", self.client.get_dashboard),
+        ):
+            try:
+                setattr(self, attr, fn())
+            except RecallAPIError:
+                pass
+
+    def refresh_flashcards(self) -> None:
+        for attr, fn in (
+            ("flashcards", self.client.list_flashcards),
+            ("due_flashcards", lambda: self.client.list_flashcards(due_only=True)),
+            ("dashboard", self.client.get_dashboard),
+        ):
+            try:
+                setattr(self, attr, fn())
+            except RecallAPIError:
+                pass
+
+    def refresh_documents(self) -> None:
+        try:
+            self.documents = self.client.list_documents()
+        except RecallAPIError:
+            pass
+
+    def refresh_settings(self) -> None:
+        for attr, fn in (
+            ("api_key_meta", self.client.get_api_key_meta),
+            ("tokens", self.client.get_tokens),
+            ("cache_info", self.client.cache_stats),
+        ):
+            try:
+                setattr(self, attr, fn())
+            except RecallAPIError:
+                pass
+        try:
+            pron = self.client.list_pronunciations()
+            self.pronunciations = list(pron.get("dictionaries") or pron.get("items") or []) if isinstance(pron, dict) else []
+        except RecallAPIError:
+            self.pronunciations = []
+
+    def load_workspace(self) -> None:
+        self.workspace_loading = True
+        try:
+            tasks: List[tuple[str, Callable[[], Any]]] = [
+                ("health_info", self.client.health),
+                ("book", self.client.get_book),
+                ("notes", self.client.get_notes),
+                ("quizzes", self.client.get_quizzes),
+                ("reviews", self.client.get_reviews),
+                ("api_key_meta", self.client.get_api_key_meta),
                 ("dashboard", self.client.get_dashboard),
                 ("flashcards", self.client.list_flashcards),
                 ("due_flashcards", lambda: self.client.list_flashcards(due_only=True)),
@@ -581,36 +729,44 @@ class RecallFletApp:
                 ("documents", self.client.list_documents),
                 ("tokens", self.client.get_tokens),
                 ("cache_info", self.client.cache_stats),
-            ):
-                try:
-                    setattr(self, attr, fn())
-                except RecallAPIError:
-                    pass
-            try:
-                pomo = self.client.get_pomodoro()
-                self.pomo_sessions_count = len(pomo.get("sessions") or [])
-                s = pomo.get("settings") or {}
-                self.pomo_focus_min = int(s.get("focusMin") or s.get("focus_min") or 25)
-                self.pomo_break_min = int(s.get("shortBreakMin") or s.get("break_min") or 5)
-                self.pomo_long_min = int(s.get("longBreakMin") or s.get("long_min") or 15)
-            except RecallAPIError:
-                pass
+                ("_pomodoro", self.client.get_pomodoro),
+                ("_pron", self.client.list_pronunciations),
+            ]
             if not self.ai_models:
-                try:
-                    models_res = self.client.list_ai_models()
-                    self.ai_models = list(models_res.get("models") or [])
-                except RecallAPIError:
-                    pass
-            try:
-                pron = self.client.list_pronunciations()
-                self.pronunciations = list(pron.get("dictionaries") or pron.get("items") or []) if isinstance(pron, dict) else []
-            except RecallAPIError:
-                self.pronunciations = []
-            valid_ids = {str(c.get("id")) for c in self.chapters if c.get("id")}
-            if self.tutor_chapter_id not in valid_ids:
-                self.tutor_chapter_id = str(self.chapters[0].get("id") or "") if self.chapters else ""
-        except RecallAPIError as exc:
-            self.toast(exc.message, is_error=True)
+                tasks.append(("_models", self.client.list_ai_models))
+
+            first_error: Optional[RecallAPIError] = None
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                future_map = {pool.submit(fn): name for name, fn in tasks}
+                for fut in future_map:
+                    name = future_map[fut]
+                    try:
+                        res = fut.result()
+                    except RecallAPIError as exc:
+                        if name == "book" and first_error is None:
+                            first_error = exc
+                        if name == "_pron":
+                            self.pronunciations = []
+                        continue
+                    if name == "_pomodoro" and isinstance(res, dict):
+                        self.pomo_sessions_count = len(res.get("sessions") or [])
+                        s = res.get("settings") or {}
+                        self.pomo_focus_min = int(s.get("focusMin") or s.get("focus_min") or 25)
+                        self.pomo_break_min = int(s.get("shortBreakMin") or s.get("break_min") or 5)
+                        self.pomo_long_min = int(s.get("longBreakMin") or s.get("long_min") or 15)
+                    elif name == "_models" and isinstance(res, dict):
+                        self.ai_models = list(res.get("models") or [])
+                    elif name == "_pron":
+                        self.pronunciations = list(res.get("dictionaries") or res.get("items") or []) if isinstance(res, dict) else []
+                    else:
+                        setattr(self, name, res)
+
+            self.chapters = _flatten_chapters(self.book)
+            self._sync_tutor_chapter()
+            if first_error is not None:
+                self.toast(first_error.message, is_error=True)
+        finally:
+            self.workspace_loading = False
 
     # ------------------------------------------------------------------
     # Audio & File Picker Hardware Helpers (Mobile-Safe TTS, STT, Dictate, Doc AI)
@@ -645,6 +801,13 @@ class RecallFletApp:
             if ev.state in (fta.AudioState.COMPLETED, fta.AudioState.STOPPED, fta.AudioState.DISPOSED):
                 if self.audio_player is new_player and self.tts_playing:
                     self.tts_playing = False
+                    if (
+                        ev.state == fta.AudioState.COMPLETED
+                        and self._tts_auto_advance
+                        and self.tts_chunk_index + 1 < len(self.tts_chunks)
+                    ):
+                        self._play_tts_chunk(self.tts_chunk_index + 1)
+                        return
                     self.render()
 
         self._tts_temp_path = new_temp
@@ -675,15 +838,141 @@ class RecallFletApp:
         cleanup_temp_file(old_temp)
         self.render()
 
+    def _split_tts_chunks(self, text: str, limit: int = 880) -> List[str]:
+        clean = " ".join((text or "").split())
+        if not clean:
+            return []
+        if len(clean) <= limit:
+            return [clean]
+        chunks: List[str] = []
+        buf = ""
+        for sent in re.split(r"(?<=[.!?।])\s+", clean):
+            part = sent.strip()
+            if not part:
+                continue
+            if len(buf) + len(part) + (1 if buf else 0) <= limit:
+                buf = f"{buf} {part}".strip()
+            else:
+                if buf:
+                    chunks.append(buf)
+                while len(part) > limit:
+                    chunks.append(part[:limit])
+                    part = part[limit:].strip()
+                buf = part
+        if buf:
+            chunks.append(buf)
+        return chunks
+
+    def _prefetch_tts_chunk(self, index: int) -> None:
+        if index < 0 or index >= len(self.tts_chunks):
+            return
+        chunk = self.tts_chunks[index]
+        lang = self.last_tts_lang or "en-IN"
+        if not is_tts_supported(lang):
+            return
+        use_pace = clamp_playback_rate(self.tts_pace)
+        cache_key = tts_cache_key(chunk, language=lang, pace=use_pace, codec="mp3")
+        if get_cached_tts_path(cache_key) or cache_key in self._tts_prefetch_inflight:
+            return
+        self._tts_prefetch_inflight.add(cache_key)
+
+        def worker() -> None:
+            try:
+                res = self.client.synthesize_tts(chunk, language=lang, pace=use_pace, codec="mp3")
+                b64 = str(res.get("audio_base64") or "")
+                if b64:
+                    save_cached_tts(cache_key, base64.b64decode(b64), mime_type=str(res.get("mime_type") or "audio/mpeg"))
+            except Exception:
+                pass
+            finally:
+                self._tts_prefetch_inflight.discard(cache_key)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _play_tts_chunk(self, index: int) -> None:
+        if not self.tts_chunks or index < 0 or index >= len(self.tts_chunks):
+            return
+        self.tts_chunk_index = index
+        self._tts_auto_advance = True
+        chunk = self.tts_chunks[index]
+        lang = self.last_tts_lang or "en-IN"
+        use_pace = clamp_playback_rate(self.tts_pace)
+        suffix = f" ({index + 1}/{len(self.tts_chunks)})" if len(self.tts_chunks) > 1 else ""
+        self.last_tts_text = chunk
+        cache_key = tts_cache_key(chunk, language=lang, pace=use_pace, codec="mp3")
+
+        saved_path = get_cached_tts_path(cache_key)
+        if saved_path:
+            cached_bytes = load_cached_tts(cache_key)
+            if cached_bytes:
+                self._play_audio_bytes(
+                    cached_bytes,
+                    f"Bulbul TTS · {lang}{suffix} (Saved)",
+                    pace=use_pace,
+                    cached_path=saved_path,
+                )
+                self._prefetch_tts_chunk(index + 1)
+                return
+
+        self.tts_loading = True
+        self.tts_loading_label = f"Generating Bulbul audio · {lang}{suffix}…"
+        self.render()
+
+        def worker() -> None:
+            try:
+                res = self.client.synthesize_tts(chunk, language=lang, pace=use_pace, codec="mp3")
+                b64 = str(res.get("audio_base64") or "")
+                if not b64:
+                    raise RecallAPIError(500, "No audio returned by Bulbul TTS.")
+                audio_bytes = base64.b64decode(b64)
+                stored_path = save_cached_tts(cache_key, audio_bytes, mime_type=str(res.get("mime_type") or "audio/mpeg"))
+                badge = " (Cached)" if res.get("cached") else " (Saved)"
+                self.tts_loading = False
+                self.tts_loading_label = ""
+                self._play_audio_bytes(
+                    audio_bytes,
+                    f"Bulbul TTS · {lang}{suffix}{badge}",
+                    pace=use_pace,
+                    cached_path=stored_path,
+                )
+                self._prefetch_tts_chunk(index + 1)
+            except RecallAPIError as exc:
+                self.tts_loading = False
+                self.tts_loading_label = ""
+                self._tts_auto_advance = False
+                self.render()
+                self.toast(exc.message, is_error=True)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def play_tts_chunks(self, text: str, language: str = "en-IN", pace: Optional[float] = None) -> None:
+        if not is_tts_supported(language):
+            self.toast(f"{language} is not yet supported by Bulbul TTS (supports 11 languages).", is_error=True)
+            return
+        chunks = self._split_tts_chunks(_strip_markdown_for_tts(text))
+        if not chunks:
+            return
+        self.tts_pace = clamp_playback_rate(pace if pace is not None else self.tts_pace)
+        self.last_tts_lang = language
+        self.tts_chunks = chunks
+        self.tts_chunk_index = 0
+        self._play_tts_chunk(0)
+
     def play_tts_text(self, text: str, language: str = "en-IN", pace: Optional[float] = None) -> None:
         clean = (text or "").strip()
         if not clean:
+            return
+        if not is_tts_supported(language):
+            self.toast(f"{language} is not yet supported by Bulbul TTS (supports 11 languages).", is_error=True)
             return
         use_pace = clamp_playback_rate(pace if pace is not None else self.tts_pace)
         snippet = clean[:1500]
         self.last_tts_text = snippet
         self.last_tts_lang = language
-        cache_key = tts_cache_key(snippet, language=language, pace=use_pace)
+        self.tts_chunks = [snippet]
+        self.tts_chunk_index = 0
+        self._tts_auto_advance = False
+        cache_key = tts_cache_key(snippet, language=language, pace=use_pace, codec="mp3")
 
         saved_path = get_cached_tts_path(cache_key)
         if saved_path:
@@ -698,24 +987,31 @@ class RecallFletApp:
                 )
                 return
 
-        self.toast("Generating Bulbul TTS audio...")
+        self.tts_loading = True
+        self.tts_loading_label = f"Generating Bulbul audio · {language}…"
+        self.render()
 
         def worker() -> None:
             try:
-                res = self.client.synthesize_tts(snippet, language=language, pace=use_pace)
+                res = self.client.synthesize_tts(snippet, language=language, pace=use_pace, codec="mp3")
                 b64 = str(res.get("audio_base64") or "")
                 if not b64:
                     raise RecallAPIError(500, "No audio returned by Bulbul TTS.")
-                wav_bytes = base64.b64decode(b64)
-                stored_path = save_cached_tts(cache_key, wav_bytes)
+                audio_bytes = base64.b64decode(b64)
+                stored_path = save_cached_tts(cache_key, audio_bytes, mime_type=str(res.get("mime_type") or "audio/mpeg"))
                 badge = " (Cached)" if res.get("cached") else " (Saved)"
+                self.tts_loading = False
+                self.tts_loading_label = ""
                 self._play_audio_bytes(
-                    wav_bytes,
+                    audio_bytes,
                     f"Bulbul TTS · {language}{badge}",
                     pace=use_pace,
                     cached_path=stored_path,
                 )
             except RecallAPIError as exc:
+                self.tts_loading = False
+                self.tts_loading_label = ""
+                self.render()
                 self.toast(exc.message, is_error=True)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -727,6 +1023,7 @@ class RecallFletApp:
         self._tts_temp_path = None
         self.tts_playing = False
         self.tts_active_label = ""
+        self._tts_auto_advance = False
         if hasattr(self.page, "run_task"):
             async def _stop() -> None:
                 await stop_and_release_audio(self.page, old_player, old_temp)
@@ -741,25 +1038,65 @@ class RecallFletApp:
         self.render()
 
     def _build_tts_mini_bar(self) -> Optional[ft.Control]:
+        if self.tts_loading:
+            return ft.Container(
+                bgcolor=self.p.sidebar,
+                border=ft.Border.only(top=ft.BorderSide(1, self.p.border)),
+                padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                content=ft.Column(
+                    [
+                        ft.Row(
+                            [
+                                busy_ring(self.p.accent, size=14),
+                                ft.Text(self.tts_loading_label or "Generating audio…", size=12, color=self.p.ink, expand=True),
+                            ],
+                            spacing=8,
+                        ),
+                        loading_bar(self.p, height=2),
+                    ],
+                    spacing=4,
+                ),
+            )
         if not self.tts_active_label:
             return None
+        mini_controls: List[ft.Control] = [
+            ft.Icon(ft.Icons.GRAPHIC_EQ, size=18, color=self.p.accent),
+            ft.Text(self.tts_active_label, size=12, color=self.p.ink, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+        ]
+        if len(self.tts_chunks) > 1:
+            mini_controls.append(
+                ft.IconButton(
+                    icon=ft.Icons.SKIP_PREVIOUS,
+                    icon_size=16,
+                    tooltip="Previous chunk",
+                    disabled=self.tts_chunk_index <= 0,
+                    on_click=lambda _: self._play_tts_chunk(self.tts_chunk_index - 1),
+                )
+            )
+            mini_controls.append(
+                ft.IconButton(
+                    icon=ft.Icons.SKIP_NEXT,
+                    icon_size=16,
+                    tooltip="Next chunk",
+                    disabled=self.tts_chunk_index >= len(self.tts_chunks) - 1,
+                    on_click=lambda _: self._play_tts_chunk(self.tts_chunk_index + 1),
+                )
+            )
+        mini_controls.extend(
+            [
+                ft.TextButton(
+                    f"{self.tts_pace}x",
+                    on_click=lambda _: self._cycle_tts_speed(),
+                ),
+                ft.IconButton(icon=ft.Icons.REPLAY, icon_size=16, tooltip="Replay", on_click=lambda _: self._replay_tts()),
+                ft.IconButton(icon=ft.Icons.STOP_CIRCLE_OUTLINED, icon_size=18, icon_color=self.p.danger, tooltip="Stop", on_click=lambda _: self.stop_tts()),
+            ]
+        )
         return ft.Container(
             bgcolor=self.p.sidebar,
             border=ft.Border.only(top=ft.BorderSide(1, self.p.border)),
             padding=ft.Padding.symmetric(horizontal=12, vertical=6),
-            content=ft.Row(
-                [
-                    ft.Icon(ft.Icons.GRAPHIC_EQ, size=18, color=self.p.accent),
-                    ft.Text(self.tts_active_label, size=12, color=self.p.ink, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                    ft.TextButton(
-                        f"{self.tts_pace}x",
-                        on_click=lambda _: self._cycle_tts_speed(),
-                    ),
-                    ft.IconButton(icon=ft.Icons.REPLAY, icon_size=16, tooltip="Replay", on_click=lambda _: self._replay_tts()),
-                    ft.IconButton(icon=ft.Icons.STOP_CIRCLE_OUTLINED, icon_size=18, icon_color=self.p.danger, tooltip="Stop", on_click=lambda _: self.stop_tts()),
-                ],
-                spacing=2,
-            ),
+            content=ft.Row(mini_controls, spacing=2),
         )
 
     def _cycle_tts_speed(self) -> None:
@@ -901,7 +1238,11 @@ class RecallFletApp:
                             self.load_workspace()
                             self.documents_open = False
                             self._open_study_seg("prs")
-                            self.toast(f"Parsed {filename} — {count} PR(s) ready for review!")
+                            warn = str(res.get("warning") or "").strip()
+                            msg = f"Parsed {filename} — {count} PR(s) ready for review!"
+                            if warn:
+                                msg = f"{msg} ({warn})"
+                            self.toast(msg)
                             return
                         elif mode == "doc_ai":
                             res = self.client.doc_ai_parse(filename, data, language=language, content_type=doc_type, collection_id=self.selected_collection_id)
@@ -1157,6 +1498,15 @@ class RecallFletApp:
     def start_quiz_player(self, quiz: Dict[str, Any]) -> None:
         self.reader_studio = False
         self.reader_chapter = None
+        self._busy_keys.clear()
+        self.workspace_loading = False
+        self.tts_loading = False
+        self.tts_loading_label = ""
+        self.pr_merge_done = 0
+        self.pr_merge_total = 0
+        self.pr_merge_label = ""
+        self.topics_status = ""
+        self.doc_status = ""
         self.active_pr = None
         self.active_assessment = None
         self.active_quiz = quiz
@@ -1166,61 +1516,87 @@ class RecallFletApp:
         self.render()
 
     def start_assessment_runner(self, assessment_id: str) -> None:
-        try:
-            self.active_assessment = self.client.get_assessment(assessment_id)
-            self.asmt_answers = {}
-            self.asmt_attempt = None
-            self.asmt_submitting = False
-            self.render()
-        except RecallAPIError as exc:
-            self.toast(exc.message, is_error=True)
+        self.active_assessment = {"id": assessment_id, "title": "Loading assessment…", "questions": []}
+        self.asmt_answers = {}
+        self.asmt_attempt = None
+        self.asmt_submitting = False
+
+        def _do() -> None:
+            try:
+                self.active_assessment = self.client.get_assessment(assessment_id)
+            except RecallAPIError as exc:
+                self.active_assessment = None
+                raise exc
+
+        self._run_bg("open_asmt", _do)
 
     def open_pr_detail(self, proposal_id: str) -> None:
-        try:
-            self.active_pr = self.client.get_review_detail(proposal_id)
-            self.pr_prism_result = ""
-            self.pr_prism_busy = False
-            self.pr_editing = False
-            self.render()
-        except RecallAPIError as exc:
-            self.toast(exc.message, is_error=True)
+        stub = next((r for r in self.reviews if str(r.get("id")) == proposal_id), {"id": proposal_id, "title": "Loading PR…"})
+        self.active_pr = dict(stub)
+        self.pr_prism_result = ""
+        self.pr_prism_busy = False
+        self.pr_editing = False
+
+        def _do() -> None:
+            detail = self.client.get_review_detail(proposal_id)
+            self.active_pr = detail
+            src_doc = detail.get("sourceDocument") or {}
+            doc_id = str(src_doc.get("id") or "")
+            if doc_id and str(src_doc.get("mimeType") or "").startswith("image/") and doc_id not in self.pr_source_preview_bytes:
+                try:
+                    raw = self.client.get_document_content(doc_id)
+                    if raw and len(raw) <= 4 * 1024 * 1024:
+                        self.pr_source_preview_bytes[doc_id] = raw
+                except Exception:
+                    pass
+
+        self._run_bg("open_pr", _do)
 
     def open_chapter_topics(self) -> None:
         if not self.reader_chapter:
             return
         cid = str(self.reader_chapter.get("id") or "")
-        try:
-            self.chapter_learning = self.client.get_chapter_learning(cid)
-        except RecallAPIError:
-            self.chapter_learning = {}
         self.reader_studio = False
         self.reader_attachments_open = False
         self.reader_topics_open = True
         self.active_topic_pack_md = ""
         self.active_topic_pack_title = ""
-        self.render()
+
+        def _do() -> None:
+            try:
+                self.chapter_learning = self.client.get_chapter_learning(cid)
+            except RecallAPIError:
+                self.chapter_learning = {}
+
+        self._run_bg("open_topics", _do)
 
     def open_chapter_attachments(self) -> None:
         if not self.reader_chapter:
             return
         cid = str(self.reader_chapter.get("id") or "")
-        try:
-            self.chapter_attachments = self.client.list_chapter_attachments(cid)
-            self.documents = self.client.list_documents()
-        except RecallAPIError:
-            self.chapter_attachments = []
         self.reader_studio = False
         self.reader_topics_open = False
         self.reader_attachments_open = True
-        self.render()
+
+        def _do() -> None:
+            try:
+                self.chapter_attachments = self.client.list_chapter_attachments(cid)
+                self.documents = self.client.list_documents()
+            except RecallAPIError:
+                self.chapter_attachments = []
+
+        self._run_bg("open_att", _do)
 
     def open_documents_hub(self) -> None:
-        try:
-            self.documents = self.client.list_documents()
-        except RecallAPIError:
-            pass
         self.documents_open = True
-        self.render()
+
+        def _do() -> None:
+            try:
+                self.documents = self.client.list_documents()
+            except RecallAPIError:
+                pass
+
+        self._run_bg("open_docs", _do)
 
     def render(self) -> None:
         with self._ui_lock:
@@ -1280,29 +1656,44 @@ class RecallFletApp:
         )
 
         def do_submit(_: Any = None) -> None:
+            if self.is_busy("auth"):
+                return
             url = (server_field.value or default_url).strip() if show_server_picker else default_url
+            email_val = email_field.value or ""
+            pw_val = password_field.value or ""
+            name_val = name_field.value or ""
             if url != self.client.base_url:
                 self.client.close()
                 self.client = RecallClient(url)
-            status_text.value = "Creating account..." if is_signup else "Signing in..."
+            self._busy_keys.add("auth")
+            status_text.value = "Creating account…" if is_signup else "Signing in…"
             status_text.color = self.p.muted
             submit_btn.disabled = True
+            submit_btn.content = busy_ring(self._on_primary(), size=18)
             self.page.update()
-            try:
-                if is_signup:
-                    self.client.signup(email_field.value or "", password_field.value or "", name_field.value or "")
-                else:
-                    self.client.login(email_field.value or "", password_field.value or "")
-                if show_server_picker:
-                    self._save_pref("recall_server_url", url)
-                self._reset_session_state()
-                self.load_workspace()
-                self.render()
-            except RecallAPIError as exc:
-                status_text.value = exc.message
-                status_text.color = self.p.danger
-                submit_btn.disabled = False
-                self.page.update()
+
+            def worker() -> None:
+                try:
+                    if is_signup:
+                        self.client.signup(email_val, pw_val, name_val)
+                    else:
+                        self.client.login(email_val, pw_val)
+                    if show_server_picker:
+                        self._save_pref("recall_server_url", url)
+                    status_text.value = "Loading workspace…"
+                    self.page.update()
+                    self._reset_session_state()
+                    self.load_workspace()
+                    self.render()
+                except RecallAPIError as exc:
+                    self._busy_keys.discard("auth")
+                    status_text.value = exc.message
+                    status_text.color = self.p.danger
+                    submit_btn.disabled = False
+                    submit_btn.content = ft.Text("Create Account" if is_signup else "Sign In")
+                    self.page.update()
+
+            threading.Thread(target=worker, daemon=True).start()
 
         submit_btn.on_click = do_submit
         password_field.on_submit = do_submit
@@ -1446,7 +1837,11 @@ class RecallFletApp:
                         [
                             self._pill("Online" if online else "Offline", self.p.add_ink if online else self.p.amber, self.p.add_bg if online else self.p.amber_soft),
                             ft.IconButton(icon=theme_icon, icon_size=18, icon_color=self.p.muted, tooltip=f"Theme: {self.theme_name}", on_click=lambda _: self.cycle_theme()),
-                            ft.IconButton(icon=ft.Icons.REFRESH, icon_size=18, icon_color=self.p.muted, tooltip="Refresh", on_click=lambda _: (self.load_workspace(), self.render())),
+                            (
+                                ft.Container(width=36, height=36, alignment=ft.Alignment(0, 0), content=busy_ring(self.p.accent, size=16))
+                                if self.workspace_loading
+                                else ft.IconButton(icon=ft.Icons.REFRESH, icon_size=18, icon_color=self.p.muted, tooltip="Refresh", on_click=lambda _: self._run_bg("refresh", self.load_workspace))
+                            ),
                         ],
                         spacing=0,
                     ),
@@ -1464,10 +1859,15 @@ class RecallFletApp:
         }
         body = views.get(self.active_tab, self._build_home_tab)()
 
+        shell_items: List[ft.Control] = [header]
+        if self.workspace_loading:
+            shell_items.append(loading_bar(self.p))
+        shell_items.append(ft.Container(expand=True, content=body))
+
         return ft.Container(
             expand=True,
             bgcolor=self.p.bg,
-            content=ft.Column([header, ft.Container(expand=True, content=body)], spacing=0, expand=True),
+            content=ft.Column(shell_items, spacing=0, expand=True),
         )
 
     # ------------------------------------------------------------------
@@ -1569,33 +1969,23 @@ class RecallFletApp:
         )
 
     def _set_chapter_status(self, chapter_id: str, status: str) -> None:
-        try:
-            self.client.set_chapter_status(chapter_id, status)
-            if self.reader_chapter and str(self.reader_chapter.get("id")) == chapter_id:
-                self._close_reader()
-            self.load_workspace()
-            self.render()
-            self.toast(f"Chapter marked {status}")
-        except RecallAPIError as exc:
-            self.toast(exc.message, is_error=True)
+        if self.reader_chapter and str(self.reader_chapter.get("id")) == chapter_id:
+            self._close_reader()
+        self.chapters = [c for c in self.chapters if str(c.get("id")) != chapter_id]
+        self.toast(f"Chapter marked {status}")
+        self._run_bg(f"ch_stat:{chapter_id}", lambda: (self.client.set_chapter_status(chapter_id, status), self.refresh_library()))
 
     def _delete_chapter_perm(self, chapter_id: str) -> None:
-        try:
-            self.client.delete_chapter(chapter_id, permanent=True)
-            self.load_workspace()
-            self.render()
-            self.toast("Chapter deleted")
-        except RecallAPIError as exc:
-            self.toast(exc.message, is_error=True)
+        self.toast("Deleting chapter…")
+        self._run_bg(f"ch_del:{chapter_id}", lambda: (self.client.delete_chapter(chapter_id, permanent=True), self.refresh_library()), toast_ok="Chapter deleted")
 
     def _empty_trash(self) -> None:
-        try:
+        def _do() -> None:
             res = self.client.empty_trash()
-            self.load_workspace()
-            self.render()
+            self.refresh_library()
             self.toast(f"Emptied trash ({res.get('deletedCount', 0)} removed)")
-        except RecallAPIError as exc:
-            self.toast(exc.message, is_error=True)
+
+        self._run_bg("empty_trash", _do)
 
     # ------------------------------------------------------------------
     # Tab 1: Library (Full-text Search, Collections Edit/Delete, Docs, Trash)
@@ -1609,16 +1999,23 @@ class RecallFletApp:
         source_chapters = archived_list if self.library_filter == "archived" else (trashed_list if self.library_filter == "trashed" else self.chapters)
 
         def on_search(e: ft.ControlEvent) -> None:
-            self.search_query = (e.control.value or "").strip()
-            if self.search_query:
-                try:
-                    res = self.client.search(self.search_query, limit=20)
-                    self.server_search_results = list(res.get("chapters") or res.get("results") or [])
-                except RecallAPIError:
-                    self.server_search_results = None
-            else:
+            query = (e.control.value or "").strip()
+            self.search_query = query
+            if not query:
                 self.server_search_results = None
-            self.render()
+                self.render()
+                return
+
+            def _do() -> None:
+                try:
+                    res = self.client.search(query, limit=20)
+                    if self.search_query == query:
+                        self.server_search_results = list(res.get("chapters") or res.get("results") or [])
+                except RecallAPIError:
+                    if self.search_query == query:
+                        self.server_search_results = None
+
+            self._run_bg("search", _do)
 
         filter_row = ft.Row(
             [
@@ -1724,55 +2121,83 @@ class RecallFletApp:
     def _show_new_collection_dialog(self) -> None:
         name_f = self._tf(label="Collection name", autofocus=True)
         desc_f = self._tf(label="Description (optional)")
+        status_t = ft.Text("", size=11, color=self.p.muted)
+        go_btn = ft.FilledButton("Create", bgcolor=self.p.accent, color=self._on_primary())
 
         def create(_: Any) -> None:
-            if not (name_f.value or "").strip():
+            title_val = (name_f.value or "").strip()
+            desc_val = desc_f.value or ""
+            if not title_val:
                 return
-            try:
-                self.client.create_collection(name_f.value or "", desc_f.value or "")
-                self.page.pop_dialog()
-                self.load_workspace()
-                self.render()
-                self.toast("Collection created")
-            except RecallAPIError as exc:
-                self.toast(exc.message, is_error=True)
+            go_btn.disabled = True
+            go_btn.content = busy_ring(self._on_primary(), size=16)
+            status_t.value = "Creating collection…"
+            self.page.update()
 
+            def _do() -> None:
+                try:
+                    self.client.create_collection(title_val, desc_val)
+                    self.page.pop_dialog()
+                    self.refresh_library()
+                    self.render()
+                    self.toast("Collection created")
+                except RecallAPIError as exc:
+                    status_t.value = exc.message
+                    status_t.color = self.p.danger
+                    go_btn.disabled = False
+                    go_btn.content = ft.Text("Create")
+                    self.page.update()
+
+            threading.Thread(target=_do, daemon=True).start()
+
+        go_btn.on_click = create
         self.page.show_dialog(ft.AlertDialog(
             title=ft.Text("New Collection"),
-            content=ft.Column([name_f, desc_f], tight=True, spacing=10, width=320),
-            actions=[ft.TextButton("Cancel", on_click=lambda _: self.page.pop_dialog()), ft.FilledButton("Create", bgcolor=self.p.accent, color=self._on_primary(), on_click=create)],
+            content=ft.Column([name_f, desc_f, status_t], tight=True, spacing=10, width=320),
+            actions=[ft.TextButton("Cancel", on_click=lambda _: self.page.pop_dialog()), go_btn],
         ))
 
     def _show_edit_collection_dialog(self, col: Dict[str, Any]) -> None:
         cid = str(col.get("id") or "")
         name_f = self._tf(label="Collection name", value=str(col.get("title") or ""))
         desc_f = self._tf(label="Description", value=str(col.get("description") or ""))
+        status_t = ft.Text("", size=11, color=self.p.muted)
+        go_btn = ft.FilledButton("Save", bgcolor=self.p.accent, color=self._on_primary())
 
         def save(_: Any) -> None:
-            try:
-                self.client.update_collection(cid, title=name_f.value or "", description=desc_f.value or "")
-                self.page.pop_dialog()
-                self.load_workspace()
-                self.render()
-                self.toast("Collection updated")
-            except RecallAPIError as exc:
-                self.toast(exc.message, is_error=True)
+            title_val = name_f.value or ""
+            desc_val = desc_f.value or ""
+            go_btn.disabled = True
+            go_btn.content = busy_ring(self._on_primary(), size=16)
+            status_t.value = "Saving collection…"
+            self.page.update()
 
+            def _do() -> None:
+                try:
+                    self.client.update_collection(cid, title=title_val, description=desc_val)
+                    self.page.pop_dialog()
+                    self.refresh_library()
+                    self.render()
+                    self.toast("Collection updated")
+                except RecallAPIError as exc:
+                    status_t.value = exc.message
+                    status_t.color = self.p.danger
+                    go_btn.disabled = False
+                    go_btn.content = ft.Text("Save")
+                    self.page.update()
+
+            threading.Thread(target=_do, daemon=True).start()
+
+        go_btn.on_click = save
         self.page.show_dialog(ft.AlertDialog(
             title=ft.Text("Edit Collection"),
-            content=ft.Column([name_f, desc_f], tight=True, spacing=10, width=320),
-            actions=[ft.TextButton("Cancel", on_click=lambda _: self.page.pop_dialog()), ft.FilledButton("Save", bgcolor=self.p.accent, color=self._on_primary(), on_click=save)],
+            content=ft.Column([name_f, desc_f, status_t], tight=True, spacing=10, width=320),
+            actions=[ft.TextButton("Cancel", on_click=lambda _: self.page.pop_dialog()), go_btn],
         ))
 
     def _delete_collection(self, cid: str) -> None:
-        try:
-            self.client.delete_collection(cid, chapter_action="move")
-            self.selected_collection_id = ""
-            self.load_workspace()
-            self.render()
-            self.toast("Collection deleted (chapters moved)")
-        except RecallAPIError as exc:
-            self.toast(exc.message, is_error=True)
+        self.selected_collection_id = ""
+        self._run_bg(f"col_del:{cid}", lambda: (self.client.delete_collection(cid, chapter_action="move"), self.refresh_library()), toast_ok="Collection deleted (chapters moved)")
 
     def _show_move_chapter_dialog(self, ch: Dict[str, Any]) -> None:
         cid = str(ch.get("id") or "")
@@ -1783,57 +2208,90 @@ class RecallFletApp:
             dense=True,
             options=[ft.dropdown.Option(str(c.get("id")), str(c.get("title") or c.get("id"))) for c in cols],
         )
+        status_t = ft.Text("", size=11, color=self.p.muted)
+        go_btn = ft.FilledButton("Move", bgcolor=self.p.accent, color=self._on_primary())
 
         def move(_: Any) -> None:
-            if not col_dd.value:
+            target_col = col_dd.value
+            if not target_col:
                 return
-            try:
-                updated = self.client.move_chapter(cid, col_dd.value)
-                if isinstance(updated, dict) and updated.get("id"):
-                    self.reader_chapter = updated
-                self.page.pop_dialog()
-                self.load_workspace()
-                self.render()
-                self.toast("Chapter moved")
-            except RecallAPIError as exc:
-                self.toast(exc.message, is_error=True)
+            go_btn.disabled = True
+            go_btn.content = busy_ring(self._on_primary(), size=16)
+            status_t.value = "Moving chapter…"
+            self.page.update()
 
+            def _do() -> None:
+                try:
+                    updated = self.client.move_chapter(cid, target_col)
+                    if isinstance(updated, dict) and updated.get("id"):
+                        self.reader_chapter = updated
+                    self.page.pop_dialog()
+                    self.refresh_library()
+                    self.render()
+                    self.toast("Chapter moved")
+                except RecallAPIError as exc:
+                    status_t.value = exc.message
+                    status_t.color = self.p.danger
+                    go_btn.disabled = False
+                    go_btn.content = ft.Text("Move")
+                    self.page.update()
+
+            threading.Thread(target=_do, daemon=True).start()
+
+        go_btn.on_click = move
         self.page.show_dialog(ft.AlertDialog(
             title=ft.Text("Move Chapter"),
-            content=ft.Column([col_dd], tight=True, width=300),
-            actions=[ft.TextButton("Cancel", on_click=lambda _: self.page.pop_dialog()), ft.FilledButton("Move", bgcolor=self.p.accent, color=self._on_primary(), on_click=move)],
+            content=ft.Column([col_dd, status_t], tight=True, width=300),
+            actions=[ft.TextButton("Cancel", on_click=lambda _: self.page.pop_dialog()), go_btn],
         ))
 
     def _show_new_chapter_dialog(self) -> None:
         title_f = self._tf(label="Chapter title", autofocus=True)
         body_f = self._tf(label="Markdown content", hint_text="Write your notes here...", multiline=True, min_lines=5, max_lines=10)
+        status_t = ft.Text("", size=11, color=self.p.muted)
+        go_btn = ft.FilledButton("Create", bgcolor=self.p.accent, color=self._on_primary())
 
         def create(_: Any) -> None:
-            if not (title_f.value or "").strip():
+            title_val = (title_f.value or "").strip()
+            body_val = body_f.value or ""
+            if not title_val:
                 self.toast("Enter a chapter title", is_error=True)
                 return
-            try:
-                created = self.client.create_chapter(title_f.value or "", body_f.value or "", self.selected_collection_id)
-                self.page.pop_dialog()
-                self.load_workspace()
-                if created and created.get("id"):
-                    self.reader_chapter = created
-                    self.reader_translated_text = ""
-                    self.reader_studio = False
-                    self.reader_topics_open = False
-                    self.reader_attachments_open = False
-                    self.reader_editing = not bool((body_f.value or "").strip())
-                    self.reader_draft_title = None
-                    self.reader_draft_content = None
-                self.render()
-                self.toast("Chapter created")
-            except RecallAPIError as exc:
-                self.toast(exc.message, is_error=True)
+            go_btn.disabled = True
+            go_btn.content = busy_ring(self._on_primary(), size=16)
+            status_t.value = "Creating chapter…"
+            self.page.update()
 
+            def _do() -> None:
+                try:
+                    created = self.client.create_chapter(title_val, body_val, self.selected_collection_id)
+                    self.page.pop_dialog()
+                    self.refresh_library()
+                    if created and created.get("id"):
+                        self.reader_chapter = created
+                        self.reader_translated_text = ""
+                        self.reader_studio = False
+                        self.reader_topics_open = False
+                        self.reader_attachments_open = False
+                        self.reader_editing = not bool(body_val.strip())
+                        self.reader_draft_title = None
+                        self.reader_draft_content = None
+                    self.render()
+                    self.toast("Chapter created")
+                except RecallAPIError as exc:
+                    status_t.value = exc.message
+                    status_t.color = self.p.danger
+                    go_btn.disabled = False
+                    go_btn.content = ft.Text("Create")
+                    self.page.update()
+
+            threading.Thread(target=_do, daemon=True).start()
+
+        go_btn.on_click = create
         self.page.show_dialog(ft.AlertDialog(
             title=ft.Text("New Chapter"),
-            content=ft.Column([title_f, body_f], tight=True, spacing=10, width=320),
-            actions=[ft.TextButton("Cancel", on_click=lambda _: self.page.pop_dialog()), ft.FilledButton("Create", bgcolor=self.p.accent, color=self._on_primary(), on_click=create)],
+            content=ft.Column([title_f, body_f, status_t], tight=True, spacing=10, width=320),
+            actions=[ft.TextButton("Cancel", on_click=lambda _: self.page.pop_dialog()), go_btn],
         ))
 
     # ------------------------------------------------------------------
@@ -1857,20 +2315,22 @@ class RecallFletApp:
             model = model_dd.value or "sarvam-105b"
             self.selected_ai_model = model
             go_btn.disabled = True
-            status_t.value = "Generating quiz with Sarvam AI..."
+            go_btn.content = busy_ring(self._on_primary(), size=16)
+            status_t.value = "Generating quiz with Sarvam AI…"
             self.page.update()
 
             def worker() -> None:
                 try:
                     saved = self.client.generate_quiz(cid, count=cnt, language=lang, model=model)
                     self.page.pop_dialog()
-                    self.load_workspace()
+                    self.refresh_quizzes()
                     self.start_quiz_player(saved)
                     self.toast("AI quiz generated!")
                 except RecallAPIError as exc:
                     status_t.value = exc.message
                     status_t.color = self.p.danger
                     go_btn.disabled = False
+                    go_btn.content = ft.Text("Generate")
                     self.page.update()
 
             threading.Thread(target=worker, daemon=True).start()
@@ -1897,14 +2357,15 @@ class RecallFletApp:
             cnt = int(count_dd.value or "8")
             lang = lang_dd.value or "en-IN"
             go_btn.disabled = True
-            status_t.value = "Generating SM-2 flashcards..."
+            go_btn.content = busy_ring(self._on_primary(), size=16)
+            status_t.value = "Generating SM-2 flashcards…"
             self.page.update()
 
             def worker() -> None:
                 try:
                     res = self.client.generate_flashcards(cid, count=cnt, language=lang, model=self.selected_ai_model)
                     self.page.pop_dialog()
-                    self.load_workspace()
+                    self.refresh_flashcards()
                     self.study_segment = "flashcards"
                     self.active_tab = 2
                     self.render()
@@ -1913,6 +2374,7 @@ class RecallFletApp:
                     status_t.value = exc.message
                     status_t.color = self.p.danger
                     go_btn.disabled = False
+                    go_btn.content = ft.Text("Generate")
                     self.page.update()
 
             threading.Thread(target=worker, daemon=True).start()
@@ -1965,27 +2427,33 @@ class RecallFletApp:
         return cleaned.strip()
 
     def open_chapter(self, chapter_id: str) -> None:
-        try:
-            self.reader_chapter = self.client.read_chapter(chapter_id)
-            if chapter_id and chapter_id != self.tutor_chapter_id:
-                self.tutor_chapter_id = chapter_id
-                if self.tutor_history_chapter_id and self.tutor_history_chapter_id != chapter_id:
-                    self.tutor_messages = []
-                    self.tutor_history_chapter_id = chapter_id
-            self.reader_translated_text = ""
-            self.reader_translating = False
-            self.reader_editing = False
-            self.reader_saving = False
-            self.reader_studio = False
-            self.reader_topics_open = False
-            self.reader_attachments_open = False
-            self.studio_result_md = ""
-            self.studio_result_title = ""
-            self.reader_draft_title = None
-            self.reader_draft_content = None
-            self.render()
-        except RecallAPIError as exc:
-            self.toast(exc.message, is_error=True)
+        stub = next((c for c in self.chapters if str(c.get("id")) == chapter_id), {"id": chapter_id, "title": "Loading chapter…"})
+        self.reader_chapter = {**stub, "content": ""}
+        if chapter_id and chapter_id != self.tutor_chapter_id:
+            self.tutor_chapter_id = chapter_id
+            if self.tutor_history_chapter_id and self.tutor_history_chapter_id != chapter_id:
+                self.tutor_messages = []
+                self.tutor_history_chapter_id = chapter_id
+        self.reader_translated_text = ""
+        self.reader_translating = False
+        self.reader_editing = False
+        self.reader_saving = False
+        self.reader_studio = False
+        self.reader_topics_open = False
+        self.reader_attachments_open = False
+        self.studio_result_md = ""
+        self.studio_result_title = ""
+        self.reader_draft_title = None
+        self.reader_draft_content = None
+
+        def _do() -> None:
+            try:
+                self.reader_chapter = self.client.read_chapter(chapter_id)
+            except RecallAPIError as exc:
+                self.reader_chapter = None
+                raise exc
+
+        self._run_bg("open_chapter", _do)
 
     def _toggle_reader_edit(self) -> None:
         if self.reader_translating or self.reader_saving:
@@ -2111,7 +2579,14 @@ class RecallFletApp:
                 [
                     ft.IconButton(icon=ft.Icons.ARROW_BACK, on_click=lambda _: self._close_reader()),
                     ft.Text(title, font_family=FONT_SERIF, size=15, weight=ft.FontWeight.BOLD, color=self.p.ink, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                    ft.IconButton(icon=ft.Icons.VOLUME_UP_OUTLINED, icon_size=19, tooltip="Read Aloud (Bulbul TTS)", icon_color=self.p.accent, on_click=lambda _: self.play_tts_text(shown_md[:1200], self.reader_lang if self.reader_translated_text else "en-IN")),
+                    ft.IconButton(
+                        icon=ft.Icons.VOLUME_UP_OUTLINED,
+                        icon_size=19,
+                        tooltip="Read Aloud (Bulbul TTS)" if is_tts_supported(self.reader_lang if self.reader_translated_text else "en-IN") else "Bulbul TTS supports 11 languages; translation & text still work.",
+                        icon_color=self.p.accent if is_tts_supported(self.reader_lang if self.reader_translated_text else "en-IN") else self.p.muted,
+                        disabled=not is_tts_supported(self.reader_lang if self.reader_translated_text else "en-IN"),
+                        on_click=lambda _: self.play_tts_chunks(shown_md, self.reader_lang if self.reader_translated_text else "en-IN"),
+                    ),
                     ft.IconButton(icon=ft.Icons.AUTO_AWESOME, icon_size=19, tooltip="AI Studio", icon_color=self.p.accent, on_click=lambda _: (setattr(self, "reader_studio", True), self.render())),
                     ft.IconButton(icon=ft.Icons.EDIT_OUTLINED, icon_size=19, tooltip="Edit notes", icon_color=self.p.ink, disabled=self.reader_translating, on_click=lambda _: self._toggle_reader_edit()),
                 ],
@@ -2149,20 +2624,27 @@ class RecallFletApp:
         )
 
         body_items: List[ft.Control] = []
-        if has_placeholder:
-            body_items.append(
-                ft.Container(
-                    padding=ft.Padding.symmetric(horizontal=12, vertical=10),
-                    bgcolor=self.p.accent_soft,
-                    border=ft.Border.all(1, self.p.accent),
-                    border_radius=RADIUS_MD,
-                    on_click=lambda _: self._toggle_reader_edit(),
-                    content=ft.Row([ft.Icon(ft.Icons.EDIT_NOTE, size=18, color=self.p.accent), ft.Text("Starter notes placeholder detected — tap to write your own notes.", size=12, color=self.p.ink, expand=True), ft.Text("Edit", size=12, weight=ft.FontWeight.W_600, color=self.p.accent)], spacing=8),
+        if self.is_busy("open_chapter"):
+            body_items.extend(skeleton_reader(self.p))
+        else:
+            if has_placeholder:
+                body_items.append(
+                    ft.Container(
+                        padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+                        bgcolor=self.p.accent_soft,
+                        border=ft.Border.all(1, self.p.accent),
+                        border_radius=RADIUS_MD,
+                        on_click=lambda _: self._toggle_reader_edit(),
+                        content=ft.Row([ft.Icon(ft.Icons.EDIT_NOTE, size=18, color=self.p.accent), ft.Text("Starter notes placeholder detected — tap to write your own notes.", size=12, color=self.p.ink, expand=True), ft.Text("Edit", size=12, weight=ft.FontWeight.W_600, color=self.p.accent)], spacing=8),
+                    )
                 )
-            )
-        body_items.append(ft.Markdown(shown_md, selectable=True, soft_line_break=True, extension_set=ft.MarkdownExtensionSet.GITHUB_WEB, md_style_sheet=self._markdown_style_sheet()))
+            body_items.append(ft.Markdown(shown_md, selectable=True, soft_line_break=True, extension_set=ft.MarkdownExtensionSet.GITHUB_WEB, md_style_sheet=self._markdown_style_sheet()))
 
-        return ft.Container(expand=True, bgcolor=self.p.bg, content=ft.Column([header, quick_bar, toolbar, ft.ListView(expand=True, padding=16, spacing=12, controls=body_items)], spacing=0, expand=True))
+        reader_rows: List[ft.Control] = [header]
+        if self.is_busy("open_chapter") or self.reader_translating:
+            reader_rows.append(loading_bar(self.p))
+        reader_rows.extend([quick_bar, toolbar, ft.ListView(expand=True, padding=16, spacing=12, controls=body_items)])
+        return ft.Container(expand=True, bgcolor=self.p.bg, content=ft.Column(reader_rows, spacing=0, expand=True))
 
     def _close_reader(self) -> None:
         self.reader_chapter = None
@@ -2263,22 +2745,38 @@ class RecallFletApp:
         return controls
 
     def _delete_quiz(self, quiz_id: str) -> None:
-        try:
-            self.client.delete_quiz(quiz_id)
-            self.load_workspace()
+        prev = list(self.quizzes)
+        self.quizzes = [q for q in self.quizzes if str(q.get("id")) != quiz_id]
+        self.render()
+        self.toast("Quiz deleted")
+
+        def worker() -> None:
+            try:
+                self.client.delete_quiz(quiz_id)
+                self.refresh_quizzes()
+            except RecallAPIError as exc:
+                self.quizzes = prev
+                self.toast(exc.message, is_error=True)
             self.render()
-            self.toast("Quiz deleted")
-        except RecallAPIError as exc:
-            self.toast(exc.message, is_error=True)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _delete_assessment(self, assessment_id: str) -> None:
-        try:
-            self.client.delete_assessment(assessment_id)
-            self.load_workspace()
+        prev = list(self.assessments)
+        self.assessments = [a for a in self.assessments if str(a.get("id")) != assessment_id]
+        self.render()
+        self.toast("Assessment deleted")
+
+        def worker() -> None:
+            try:
+                self.client.delete_assessment(assessment_id)
+                self.refresh_quizzes()
+            except RecallAPIError as exc:
+                self.assessments = prev
+                self.toast(exc.message, is_error=True)
             self.render()
-            self.toast("Assessment deleted")
-        except RecallAPIError as exc:
-            self.toast(exc.message, is_error=True)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _build_pr_row_card(self, pr: Dict[str, Any], compact: bool = False) -> ft.Control:
         pid = str(pr.get("id") or "")
@@ -2338,6 +2836,15 @@ class RecallFletApp:
                 singles.append(pr)
 
         cards: List[ft.Control] = []
+        if self.pr_merge_total > 0:
+            cards.append(
+                status_banner(
+                    f"Merging {self.pr_merge_done} / {self.pr_merge_total} chapter PR(s)…",
+                    self.p,
+                    value=self.pr_merge_done / max(1, self.pr_merge_total),
+                    detail=self.pr_merge_label[:48],
+                )
+            )
         for doc_id in order:
             items = grouped[doc_id]
             if len(items) == 1:
@@ -2406,20 +2913,29 @@ class RecallFletApp:
         return cards
 
     def _merge_pr_ids(self, proposal_ids: List[str], label: str = "PRs") -> None:
-        if not proposal_ids:
+        if not proposal_ids or self.pr_merge_total > 0:
             return
-        self.toast(f"Approving {len(proposal_ids)} chapter PR(s) for {label[:32]}...")
+        self.pr_merge_done = 0
+        self.pr_merge_total = len(proposal_ids)
+        self.pr_merge_label = label
+        self.render()
 
         def worker() -> None:
             ok_count = 0
             fail_count = 0
-            for pid in proposal_ids:
+            for idx, pid in enumerate(proposal_ids, start=1):
                 try:
                     self.client.merge_review(pid)
                     ok_count += 1
                 except RecallAPIError:
                     fail_count += 1
-            self.load_workspace()
+                self.pr_merge_done = idx
+                self.render()
+            self.pr_merge_done = 0
+            self.pr_merge_total = 0
+            self.pr_merge_label = ""
+            self.refresh_reviews()
+            self.refresh_library()
             self.render()
             msg = f"Merged {ok_count} chapter(s) into Library!" + (f" ({fail_count} failed)" if fail_count else "")
             self.toast(msg, is_error=(ok_count == 0 and fail_count > 0))
@@ -2427,18 +2943,18 @@ class RecallFletApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _pr_action(self, action: str, proposal_id: str) -> None:
-        try:
+        def _do() -> None:
             if action == "merge":
                 self.client.merge_review(proposal_id)
             elif action == "reject":
                 self.client.reject_review(proposal_id)
             else:
                 self.client.revert_review(proposal_id)
-            self.load_workspace()
-            self.render()
-            self.toast(f"PR {action}d")
-        except RecallAPIError as exc:
-            self.toast(exc.message, is_error=True)
+            self.refresh_reviews()
+            if action in ("merge", "revert"):
+                self.refresh_library()
+
+        self._run_bg(f"pr:{proposal_id}", _do, toast_ok=f"PR {action}d")
 
     def _format_clock(self) -> str:
         mins, secs = divmod(max(0, self.timer_seconds), 60)
@@ -2461,11 +2977,15 @@ class RecallFletApp:
         def save_settings(_: Any) -> None:
             try:
                 f, b, l = max(1, int(focus_f.value or "25")), max(1, int(break_f.value or "5")), max(1, int(long_f.value or "15"))
+            except ValueError as exc:
+                self.toast(str(exc), is_error=True)
+                return
+
+            def _do() -> None:
                 self.client.update_pomodoro_settings({"focusMin": f, "shortBreakMin": b, "longBreakMin": l})
                 self.pomo_focus_min, self.pomo_break_min, self.pomo_long_min = f, b, l
-                self.toast("Pomodoro settings saved")
-            except (ValueError, RecallAPIError) as exc:
-                self.toast(str(exc), is_error=True)
+
+            self._run_bg("pomo_save", _do, toast_ok="Pomodoro settings saved")
 
         def toggle_timer(_: Any) -> None:
             if self.timer_running:
@@ -2566,28 +3086,31 @@ class RecallFletApp:
         cid = self.tutor_chapter_id
         lang = self.tutor_lang
         model = self.selected_ai_model
-        speak = self.tutor_auto_speak
+        speak = self.tutor_auto_speak and is_tts_supported(lang)
 
         def worker() -> None:
             try:
-                res = self.client.voice_tutor(cid, clean, history=history_before, target_language=lang, speak=speak, model=model)
+                res = self.client.voice_tutor(cid, clean, history=history_before, target_language=lang, speak=self.tutor_auto_speak, model=model)
                 reply = str(res.get("reply") or res.get("answer") or res.get("text") or "Done.").strip()
                 self.tutor_messages.append({"role": "assistant", "content": reply})
                 self.tutor_busy = False
                 self.tutor_status = ""
+                if res.get("tts_notice"):
+                    self.toast(str(res["tts_notice"]), is_error=False)
                 b64 = str(res.get("audio_base64") or "")
                 if speak and b64:
                     try:
-                        wav_bytes = base64.b64decode(b64)
+                        audio_bytes = base64.b64decode(b64)
                         spoken_key_text = _strip_markdown_for_tts(reply)[:1500]
                         self.last_tts_text = spoken_key_text
                         self.last_tts_lang = lang
                         stored_path = save_cached_tts(
-                            tts_cache_key(spoken_key_text, language=lang, pace=self.tts_pace),
-                            wav_bytes,
+                            tts_cache_key(spoken_key_text, language=lang, pace=self.tts_pace, codec="mp3"),
+                            audio_bytes,
+                            mime_type=str(res.get("mime_type") or "audio/mpeg"),
                         )
                         self._play_audio_bytes(
-                            wav_bytes,
+                            audio_bytes,
                             f"Tutor · {lang} (Saved)",
                             pace=self.tts_pace,
                             cached_path=stored_path,
@@ -2661,6 +3184,7 @@ class RecallFletApp:
         def on_lang_select(ev: ft.ControlEvent) -> None:
             if ev.control.value:
                 self.tutor_lang = str(ev.control.value)
+                self.render()
 
         def on_model_select(ev: ft.ControlEvent) -> None:
             if ev.control.value:
@@ -2679,11 +3203,18 @@ class RecallFletApp:
             overflow=ft.TextOverflow.ELLIPSIS,
         )
 
+        tutor_tts_ok = is_tts_supported(self.tutor_lang)
         mode_row = ft.Row(
             [
                 ft.OutlinedButton("Tutor Chat", on_click=lambda _: (sync_voice_inputs(), setattr(self, "voice_mode", "tutor"), self.render()), style=ft.ButtonStyle(color=self.p.accent if self.voice_mode == "tutor" else self.p.muted)),
                 ft.OutlinedButton("Speak-to-Recall", on_click=lambda _: (sync_voice_inputs(), setattr(self, "voice_mode", "recall"), self.render()), style=ft.ButtonStyle(color=self.p.accent if self.voice_mode == "recall" else self.p.muted)),
-                ft.Switch(label="TTS (Text-to-Speech)", value=self.tutor_auto_speak, on_change=lambda e: (sync_voice_inputs(), setattr(self, "tutor_auto_speak", bool(e.control.value)))),
+                ft.Switch(
+                    label="TTS (Text-to-Speech)" if tutor_tts_ok else "TTS (N/A · text only)",
+                    value=self.tutor_auto_speak and tutor_tts_ok,
+                    disabled=not tutor_tts_ok,
+                    tooltip="Auto-speak replies via Bulbul TTS" if tutor_tts_ok else "Bulbul TTS supports 11 languages; replies appear as text.",
+                    on_change=lambda e: (sync_voice_inputs(), setattr(self, "tutor_auto_speak", bool(e.control.value))),
+                ),
             ],
             spacing=6,
             wrap=True,
@@ -2865,23 +3396,24 @@ class RecallFletApp:
 
         def save_note(_: Any = None, auto_tag: bool = False) -> None:
             txt = (note_field.value or "").strip()
-            if not txt:
+            if not txt or self.is_busy("save_note"):
                 return
-            tag = tag_dd.value or "Note"
-            if auto_tag:
-                try:
-                    prism = self.client.prism_classify_note(txt)
-                    if prism.get("tag"):
-                        tag = str(prism["tag"])
-                except RecallAPIError:
-                    pass
-            try:
+            chosen_tag = tag_dd.value or "Note"
+
+            def _do() -> None:
+                tag = chosen_tag
+                if auto_tag:
+                    try:
+                        prism = self.client.prism_classify_note(txt)
+                        if prism.get("tag"):
+                            tag = str(prism["tag"])
+                    except RecallAPIError:
+                        pass
                 self.client.add_note(txt, tag=tag)
-                self.load_workspace()
-                self.render()
+                self.refresh_notes()
                 self.toast(f"Note saved ({tag})")
-            except RecallAPIError as exc:
-                self.toast(exc.message, is_error=True)
+
+            self._run_bg("save_note", _do)
 
         note_field.on_submit = lambda _: save_note()
 
@@ -2891,25 +3423,19 @@ class RecallFletApp:
             val = (key_field.value or "").strip()
             if not val:
                 return
-            try:
-                self.client.save_api_key(val)
-                self.load_workspace()
-                self.render()
-                self.toast("Personal API key saved")
-            except RecallAPIError as exc:
-                self.toast(exc.message, is_error=True)
+            self._run_bg("save_key", lambda: (self.client.save_api_key(val), self.refresh_settings()), toast_ok="Personal API key saved")
 
         token_label_f = self._tf(label="New MCP token label", hint_text="e.g. Android Flet", expand=True)
 
         def create_mcp_token(_: Any) -> None:
-            try:
-                created = self.client.create_token(token_label_f.value or "Flet Android Token")
+            lbl = token_label_f.value or "Flet Android Token"
+
+            def _do() -> None:
+                created = self.client.create_token(lbl)
                 self.new_token_plaintext = str(created.get("token") or "")
-                self.load_workspace()
-                self.render()
-                self.toast("MCP token created!")
-            except RecallAPIError as exc:
-                self.toast(exc.message, is_error=True)
+                self.refresh_settings()
+
+            self._run_bg("add_token", _do, toast_ok="MCP token created!")
 
         gloss_term_f = self._tf(hint_text="term=spoken", expand=True)
         gloss_lang_dd = ft.Dropdown(value="hi-IN", width=105, dense=True, options=[ft.dropdown.Option(code, code) for code, _ in SUPPORTED_LANGUAGES[:8]])
@@ -2920,48 +3446,109 @@ class RecallFletApp:
                 self.toast("Use format: API=A P I", is_error=True)
                 return
             term, spoken = raw.split("=", 1)
-            try:
-                self.client.create_pronunciation(gloss_lang_dd.value or "hi-IN", {term.strip(): spoken.strip()})
-                self.load_workspace()
-                self.render()
-                self.toast("Glossary added")
-            except RecallAPIError as exc:
-                self.toast(exc.message, is_error=True)
+            lang = gloss_lang_dd.value or "hi-IN"
+            self._run_bg("add_gloss", lambda: (self.client.create_pronunciation(lang, {term.strip(): spoken.strip()}), self.refresh_settings()), toast_ok="Glossary added")
 
         def del_glossary(dict_id: str) -> None:
-            try:
-                self.client.delete_pronunciation(dict_id)
-                self.load_workspace()
-                self.render()
-                self.toast("Glossary deleted")
-            except RecallAPIError as exc:
-                self.toast(exc.message, is_error=True)
+            prev = list(self.pronunciations)
+            self.pronunciations = [d for d in self.pronunciations if str(d.get("dict_id") or d.get("id") or "") != dict_id]
+            self.render()
+            self.toast("Glossary deleted")
+
+            def worker() -> None:
+                try:
+                    self.client.delete_pronunciation(dict_id)
+                except RecallAPIError as exc:
+                    self.pronunciations = prev
+                    self.toast(exc.message, is_error=True)
+                    self.render()
+
+            threading.Thread(target=worker, daemon=True).start()
 
         def export_account(_: Any) -> None:
-            try:
+            def _do() -> None:
                 data = self.client.export_account()
                 self.export_json_preview = json.dumps(data, indent=2, ensure_ascii=False)[:1500]
-                self.render()
-                self.toast("Account JSON exported below")
-            except RecallAPIError as exc:
-                self.toast(exc.message, is_error=True)
+
+            self._run_bg("export_acct", _do, toast_ok="Account JSON exported below")
 
         def confirm_delete_account(_: Any) -> None:
-            def do_del(_: Any) -> None:
-                try:
-                    self.client.delete_account()
-                    self.page.pop_dialog()
-                    self._reset_session_state()
-                    self.render()
-                    self.toast("Account deleted")
-                except RecallAPIError as exc:
-                    self.toast(exc.message, is_error=True)
+            del_btn = ft.FilledButton("Delete", bgcolor=self.p.danger, color="#FFFFFF")
 
+            def do_del(_: Any) -> None:
+                del_btn.disabled = True
+                del_btn.content = busy_ring("#FFFFFF", size=16)
+                self.page.update()
+
+                def _do() -> None:
+                    try:
+                        self.client.delete_account()
+                        self.page.pop_dialog()
+                        self._reset_session_state()
+                        self.render()
+                        self.toast("Account deleted")
+                    except RecallAPIError as exc:
+                        del_btn.disabled = False
+                        del_btn.content = ft.Text("Delete")
+                        self.page.update()
+                        self.toast(exc.message, is_error=True)
+
+                threading.Thread(target=_do, daemon=True).start()
+
+            del_btn.on_click = do_del
             self.page.show_dialog(ft.AlertDialog(
                 title=ft.Text("Delete Account?"),
                 content=ft.Text("This permanently deletes all your chapters, notes, quizzes, flashcards, and tokens."),
-                actions=[ft.TextButton("Cancel", on_click=lambda _: self.page.pop_dialog()), ft.FilledButton("Delete", bgcolor=self.p.danger, color="#FFFFFF", on_click=do_del)],
+                actions=[ft.TextButton("Cancel", on_click=lambda _: self.page.pop_dialog()), del_btn],
             ))
+
+        def pin_note_opt(nid: str) -> None:
+            for n in self.notes:
+                if str(n.get("id") or "") == nid:
+                    n["pinned"] = not bool(n.get("pinned"))
+            self.render()
+
+            def worker() -> None:
+                try:
+                    self.client.pin_note(nid)
+                except RecallAPIError as exc:
+                    self.refresh_notes()
+                    self.toast(exc.message, is_error=True)
+                    self.render()
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def del_note_opt(nid: str) -> None:
+            prev = list(self.notes)
+            self.notes = [n for n in self.notes if str(n.get("id") or "") != nid]
+            self.render()
+            self.toast("Note deleted")
+
+            def worker() -> None:
+                try:
+                    self.client.delete_note(nid)
+                except RecallAPIError as exc:
+                    self.notes = prev
+                    self.toast(exc.message, is_error=True)
+                    self.render()
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def revoke_token_opt(tid: str) -> None:
+            prev = list(self.tokens)
+            self.tokens = [t for t in self.tokens if str(t.get("id") or "") != tid]
+            self.render()
+            self.toast("Token revoked")
+
+            def worker() -> None:
+                try:
+                    self.client.revoke_token(tid)
+                except RecallAPIError as exc:
+                    self.tokens = prev
+                    self.toast(exc.message, is_error=True)
+                    self.render()
+
+            threading.Thread(target=worker, daemon=True).start()
 
         key_label = self.api_key_meta.get("masked") or ("Configured" if self.api_key_meta.get("configured") else "Not set")
         key_src = str(self.api_key_meta.get("source") or "none")
@@ -2974,8 +3561,8 @@ class RecallFletApp:
                 ft.Row([
                     self._pill(str(n.get("tag") or "Note"), self.p.accent, self.p.accent_soft),
                     ft.Text(str(n.get("chapterTitle") or ""), size=10, color=self.p.muted, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                    ft.IconButton(icon=ft.Icons.PUSH_PIN if pinned else ft.Icons.PUSH_PIN_OUTLINED, icon_size=15, icon_color=self.p.amber if pinned else self.p.muted, on_click=lambda _, _id=nid: (self.client.pin_note(_id), self.load_workspace(), self.render())),
-                    ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=15, icon_color=self.p.muted, on_click=lambda _, _id=nid: (self.client.delete_note(_id), self.load_workspace(), self.render(), self.toast("Note deleted"))),
+                    ft.IconButton(icon=ft.Icons.PUSH_PIN if pinned else ft.Icons.PUSH_PIN_OUTLINED, icon_size=15, icon_color=self.p.amber if pinned else self.p.muted, on_click=lambda _, _id=nid: pin_note_opt(_id)),
+                    ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=15, icon_color=self.p.muted, on_click=lambda _, _id=nid: del_note_opt(_id)),
                 ], spacing=2),
                 ft.Text(str(n.get("text") or ""), size=12, color=self.p.ink),
             ], spacing=0))
@@ -2986,7 +3573,7 @@ class RecallFletApp:
             gloss_rows.append(ft.Row([ft.Text(did, font_family=FONT_MONO, size=10, color=self.p.muted, expand=True), ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=15, tooltip="Delete glossary", on_click=lambda _, _id=did: del_glossary(_id))]))
 
         token_rows = [
-            ft.Row([ft.Text(f"{t.get('label') or 'Token'} ({t.get('prefix') or 'rcl_...'})", size=11, color=self.p.ink, expand=True), ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=15, tooltip="Revoke", on_click=lambda _, _id=str(t.get("id")): (self.client.revoke_token(_id), self.load_workspace(), self.render(), self.toast("Token revoked")))])
+            ft.Row([ft.Text(f"{t.get('label') or 'Token'} ({t.get('prefix') or 'rcl_...'})", size=11, color=self.p.ink, expand=True), ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=15, tooltip="Revoke", on_click=lambda _, _id=str(t.get("id")): revoke_token_opt(_id))])
             for t in self.tokens[:6]
         ]
 
@@ -3003,17 +3590,22 @@ class RecallFletApp:
                         ft.IconButton(icon=ft.Icons.STOP_CIRCLE if self.recording_target == "dictate" else ft.Icons.MIC, icon_color=self.p.danger if self.recording_target == "dictate" else self.p.accent, tooltip="Dictate note (dictate-v1)", on_click=lambda _: self.toggle_mic_recording("dictate")),
                         ft.IconButton(icon=ft.Icons.UPLOAD_FILE, icon_size=18, tooltip="Dictate from audio file", on_click=lambda _: self.pick_and_transcribe_audio("dictate")),
                     ]),
-                    ft.Row([note_field, tag_dd, ft.IconButton(icon=ft.Icons.AUTO_AWESOME, tooltip="Save with Prism auto-tag", icon_color=self.p.amber, on_click=lambda _: save_note(auto_tag=True)), ft.IconButton(icon=ft.Icons.ADD_CIRCLE, tooltip="Save note", icon_color=self.p.accent, on_click=lambda _: save_note(auto_tag=False))], spacing=2),
+                    ft.Row([
+                        note_field,
+                        tag_dd,
+                        busy_ring(self.p.accent, size=18) if self.is_busy("save_note") else ft.IconButton(icon=ft.Icons.AUTO_AWESOME, tooltip="Save with Prism auto-tag", icon_color=self.p.amber, on_click=lambda _: save_note(auto_tag=True)),
+                        ft.IconButton(icon=ft.Icons.ADD_CIRCLE, tooltip="Save note", icon_color=self.p.accent, disabled=self.is_busy("save_note"), on_click=lambda _: save_note(auto_tag=False)),
+                    ], spacing=2),
                     *note_rows,
                 ], spacing=8)),
                 build_math_verifier_card(self),
-                self._card(ft.Column([ft.Text(f"Pronunciation Glossary ({len(self.pronunciations)})", size=14, weight=ft.FontWeight.W_600, color=self.p.ink), ft.Row([gloss_term_f, gloss_lang_dd, ft.IconButton(icon=ft.Icons.ADD_CIRCLE, icon_color=self.p.accent, on_click=add_glossary)], spacing=4), *gloss_rows], spacing=6)),
+                self._card(ft.Column([ft.Text(f"Pronunciation Glossary ({len(self.pronunciations)})", size=14, weight=ft.FontWeight.W_600, color=self.p.ink), ft.Row([gloss_term_f, gloss_lang_dd, busy_ring(self.p.accent, size=18) if self.is_busy("add_gloss") else ft.IconButton(icon=ft.Icons.ADD_CIRCLE, icon_color=self.p.accent, on_click=add_glossary)], spacing=4), *gloss_rows], spacing=6)),
                 self._card(ft.Column([
                     ft.Text("Cache & Search Index", size=14, weight=ft.FontWeight.W_600, color=self.p.ink),
                     ft.Text(f"Cache: {json.dumps(self.cache_info) if self.cache_info else '—'}", font_family=FONT_MONO, size=10, color=self.p.muted),
                     ft.Row([
-                        ft.OutlinedButton("Clear AI Cache", on_click=lambda _: (self.client.clear_cache(), self.load_workspace(), self.render(), self.toast("AI cache cleared"))),
-                        ft.OutlinedButton("Rebuild Search", on_click=lambda _: (self.client.rebuild_search(), self.toast("Search index refreshed"))),
+                        busy_outlined_button("Clear AI Cache", "Clearing…", self.is_busy("clear_cache"), lambda _: self._run_bg("clear_cache", lambda: (self.client.clear_cache(), self.refresh_settings()), toast_ok="AI cache cleared"), self.p),
+                        busy_outlined_button("Rebuild Search", "Rebuilding…", self.is_busy("rebuild_search"), lambda _: self._run_bg("rebuild_search", self.client.rebuild_search, toast_ok="Search index refreshed"), self.p),
                     ], spacing=6, wrap=True),
                 ], spacing=6)),
                 self._card(ft.Column([
@@ -3021,26 +3613,26 @@ class RecallFletApp:
                     ft.Text(f"Active key: {key_label} ({key_src})", size=12, color=self.p.muted),
                     key_field,
                     ft.Row([
-                        ft.FilledButton("Save Key", bgcolor=self.p.accent, color=self._on_primary(), on_click=save_key),
-                        ft.OutlinedButton("Test Key", on_click=lambda _: self.toast("Sarvam API key verified OK!") if self.client.test_api_key() else None),
-                        ft.TextButton("Delete", on_click=lambda _: (self.client.delete_api_key(), self.load_workspace(), self.render(), self.toast("Personal key removed"))) if key_src == "personal" else ft.Container(),
+                        busy_filled_button("Save Key", "Saving…", self.is_busy("save_key"), save_key, self.p, self._on_primary()),
+                        busy_outlined_button("Test Key", "Verifying…", self.is_busy("test_key"), lambda _: self._run_bg("test_key", self.client.test_api_key, toast_ok="Sarvam API key verified OK!"), self.p),
+                        ft.TextButton("Delete", disabled=self.is_busy("del_key"), on_click=lambda _: self._run_bg("del_key", lambda: (self.client.delete_api_key(), self.refresh_settings()), toast_ok="Personal key removed")) if key_src == "personal" else ft.Container(),
                     ], spacing=6, wrap=True),
                 ], spacing=8)),
                 self._card(ft.Column([
                     ft.Text(f"MCP Tokens ({len(self.tokens)} active · {self.health_info.get('remote_mcp_tools', 16)} tools)", size=14, weight=ft.FontWeight.W_600, color=self.p.ink),
-                    ft.Row([token_label_f, ft.IconButton(icon=ft.Icons.ADD_CIRCLE, icon_color=self.p.accent, on_click=create_mcp_token)], spacing=4),
+                    ft.Row([token_label_f, busy_ring(self.p.accent, size=18) if self.is_busy("add_token") else ft.IconButton(icon=ft.Icons.ADD_CIRCLE, icon_color=self.p.accent, on_click=create_mcp_token)], spacing=4),
                     ft.Text(f"New token: {self.new_token_plaintext}", font_family=FONT_MONO, size=10, color=self.p.accent, selectable=True) if self.new_token_plaintext else ft.Container(),
                     *token_rows,
                 ], spacing=6)),
                 self._card(ft.Column([
                     ft.Text("Account Data", size=14, weight=ft.FontWeight.W_600, color=self.p.ink),
                     ft.Row([
-                        ft.OutlinedButton("Export JSON", icon=ft.Icons.DOWNLOAD_OUTLINED, on_click=export_account),
+                        busy_outlined_button("Export JSON", "Exporting…", self.is_busy("export_acct"), export_account, self.p, icon=ft.Icons.DOWNLOAD_OUTLINED),
                         ft.OutlinedButton("Delete Account", icon=ft.Icons.DELETE_FOREVER, on_click=confirm_delete_account),
                     ], spacing=6, wrap=True),
                     ft.Text(self.export_json_preview, font_family=FONT_MONO, size=10, color=self.p.muted, selectable=True) if self.export_json_preview else ft.Container(),
                 ], spacing=6)),
-                ft.OutlinedButton("Sign Out", icon=ft.Icons.LOGOUT, on_click=lambda _: (self.client.logout(), self._reset_session_state(), self.render())),
+                busy_outlined_button("Sign Out", "Signing out…", self.is_busy("sign_out"), lambda _: self._run_bg("sign_out", lambda: (self.client.logout(), self._reset_session_state())), self.p, icon=ft.Icons.LOGOUT),
             ],
         )
 

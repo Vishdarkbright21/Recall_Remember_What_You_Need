@@ -70,12 +70,26 @@
 
     s = escapeHtml(s);
 
-    s = s.replace(/\*\*\*([^*]+)\*\*\*/g, "<strong><em>$1</em></strong>");
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    s = s.replace(/__([^_]+)__/g, "<strong>$1</strong>");
-    s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
-    s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?;:]|$)/g, "$1<em>$2</em>");
-    s = s.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?;:]|$)/g, "$1<em>$2</em>");
+    const emphasisStashes = [];
+    const stashEm = (html) => {
+      const token = `\u0000E${emphasisStashes.length}\u0000`;
+      emphasisStashes.push(html);
+      return token;
+    };
+    const applyItalic = (str) =>
+      str.replace(/(^|[\s(])\*(?=\S)((?:[^*\n]|(?<=\s)\*(?=\s))*?\S)\*(?=[\s).,!?;:]|$)/g, "$1<em>$2</em>");
+
+    s = s.replace(/\*\*\*((?=\S)(?:[^*\n]|\*(?!\*\*))*?\S)\*\*\*/g, (_, inner) =>
+      stashEm(`<strong><em>${inner}</em></strong>`)
+    );
+    s = s.replace(/\*\*((?=\S)(?:[^*\n]|\*(?!\*))*?\S)\*\*/g, (_, inner) =>
+      stashEm(`<strong>${applyItalic(inner)}</strong>`)
+    );
+    s = s.replace(/__([^\s_](?:[^_\n]*?[^\s_])?)__/g, (_, inner) => stashEm(`<strong>${inner}</strong>`));
+    s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+    s = applyItalic(s);
+    s = s.replace(/(^|[\s(])_(?=\S)([^_\n]*?\S)_(?=[\s).,!?;:]|$)/g, "$1<em>$2</em>");
+    s = s.replace(/\u0000E(\d+)\u0000/g, (_, idx) => emphasisStashes[Number(idx)] ?? "");
 
     s = s.replace(/\u0000P(\d+)\u0000/g, (_, idx) => placeholders[Number(idx)] ?? "");
     return s;

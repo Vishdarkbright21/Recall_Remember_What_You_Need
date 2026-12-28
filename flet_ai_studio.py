@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Dict, List
 
 import flet as ft
 
+from flet_loaders import busy_filled_button, loading_bar, skeleton_cards, status_banner
 from recall_client import RecallAPIError
 from theme_tokens import (
     FONT_MONO,
@@ -15,6 +16,7 @@ from theme_tokens import (
     RADIUS_PILL,
     SUPPORTED_LANGUAGES,
     TRANSLATE_STYLES,
+    is_tts_supported,
 )
 
 if TYPE_CHECKING:
@@ -58,6 +60,7 @@ def build_ai_studio_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control
         dense=True,
         width=155,
         options=[ft.dropdown.Option(code, label) for code, label in SUPPORTED_LANGUAGES],
+        on_select=lambda e: (setattr(app, "studio_lang", str(e.control.value or "en-IN")), app.render()),
     )
     quiz_count_dd = ft.Dropdown(
         label="Questions",
@@ -202,9 +205,10 @@ def build_ai_studio_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control
         )
 
     def explain(_: Any) -> None:
+        chosen_model = "glm5.3-flash" if app.explain_fast else (model_dd.value or "sarvam-105b")
         run_studio(
             "Explaining Chapter",
-            lambda: app.client.explain_chapter(cid, explain_f.value or "Key concepts clearly", target_language=lang_dd.value or "hi-IN", model=model_dd.value),
+            lambda: app.client.explain_chapter(cid, explain_f.value or "Key concepts clearly", target_language=lang_dd.value or "hi-IN", model=chosen_model),
             lambda res: (
                 setattr(app, "studio_result_title", f"Explanation ({res.get('language_label') or res.get('language', '')})"),
                 setattr(app, "studio_result_md", str(res.get("explanation") or "")),
@@ -308,19 +312,6 @@ def build_ai_studio_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control
     )
 
     items: List[ft.Control] = []
-    if app.studio_busy:
-        items.append(
-            app._card(
-                ft.Row(
-                    [
-                        ft.ProgressRing(width=18, height=18, stroke_width=2),
-                        ft.Text(f"{app.studio_busy_label}...", size=13, color=app.p.ink),
-                    ],
-                    spacing=10,
-                )
-            )
-        )
-
     if app.studio_result_md:
         items.append(
             app._card(
@@ -349,6 +340,8 @@ def build_ai_studio_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control
             )
         )
 
+    explain_badge_text = "glm5.3-flash" if app.explain_fast else (model_dd.value or "sarvam-105b")
+    explain_lang_tts_ok = is_tts_supported(app.studio_lang or "en-IN")
     items.extend(
         [
             app._card(
@@ -397,8 +390,19 @@ def build_ai_studio_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control
             app._card(
                 ft.Column(
                     [
-                        ft.Text("Explain, Translate PR & Prism Tools", size=13, weight=ft.FontWeight.W_600, color=app.p.ink),
+                        ft.Row(
+                            [
+                                ft.Text("Explain, Translate PR & Prism Tools", size=13, weight=ft.FontWeight.W_600, color=app.p.ink, expand=True),
+                                app._pill(explain_badge_text, app.p.accent, app.p.accent_soft),
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        ),
                         explain_f,
+                        ft.Checkbox(
+                            label="Fast mode (glm5.3-flash)",
+                            value=app.explain_fast,
+                            on_change=lambda e: (setattr(app, "explain_fast", bool(e.control.value)), app.render()),
+                        ),
                         ft.Row(
                             [
                                 ft.FilledButton("Explain", bgcolor=app.p.accent, color=app._on_primary(), disabled=app.studio_busy, on_click=explain, expand=True),
@@ -417,7 +421,14 @@ def build_ai_studio_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control
                         ft.Row(
                             [
                                 ft.OutlinedButton("Detect Language", disabled=app.studio_busy, on_click=identify_lang, expand=True),
-                                ft.OutlinedButton("Read Aloud (TTS)", icon=ft.Icons.VOLUME_UP_OUTLINED, disabled=app.studio_busy, on_click=lambda _: app.play_tts_text(content_md[:1200], lang_dd.value or "en-IN"), expand=True),
+                                ft.OutlinedButton(
+                                    "Read Aloud (TTS)" if explain_lang_tts_ok else "TTS N/A (11 langs)",
+                                    icon=ft.Icons.VOLUME_UP_OUTLINED,
+                                    disabled=app.studio_busy or not explain_lang_tts_ok,
+                                    tooltip="Read aloud with Bulbul TTS" if explain_lang_tts_ok else "Bulbul TTS supports 11 languages; translation & chat still work.",
+                                    on_click=lambda _: app.play_tts_text(content_md[:1200], lang_dd.value or "en-IN"),
+                                    expand=True,
+                                ),
                             ],
                             spacing=8,
                         ),
@@ -430,10 +441,20 @@ def build_ai_studio_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control
         ]
     )
 
+    top_controls: List[ft.Control] = [header]
+    if app.studio_busy:
+        top_controls.append(loading_bar(app.p))
+        top_controls.append(
+            ft.Container(
+                padding=ft.Padding.only(left=16, right=16, top=8),
+                content=status_banner(f"{app.studio_busy_label}…", app.p),
+            )
+        )
+    top_controls.append(ft.ListView(expand=True, padding=16, spacing=12, controls=items))
     return ft.Container(
         expand=True,
         bgcolor=app.p.bg,
-        content=ft.Column([header, ft.ListView(expand=True, padding=16, spacing=12, controls=items)], spacing=0, expand=True),
+        content=ft.Column(top_controls, spacing=0, expand=True),
     )
 
 
@@ -563,16 +584,20 @@ def build_quiz_player_view(app: "RecallFletApp") -> ft.Control:
         )
 
     def submit_quiz(_: Any) -> None:
+        if app.is_busy("quiz_submit"):
+            return
         final_score = sum(1 for i, qq in enumerate(questions) if app.quiz_answers.get(i) == qq.get("answer_index"))
         app.quiz_submitted = True
         qid = str(quiz.get("id") or "")
-        if qid:
-            try:
-                app.client.score_quiz(qid, final_score, total)
-                app.load_workspace()
-            except RecallAPIError as exc:
-                app.toast(exc.message, is_error=True)
-        app.render()
+        if not qid:
+            app.render()
+            return
+
+        def _do() -> None:
+            app.client.score_quiz(qid, final_score, total)
+            app.refresh_quizzes()
+
+        app._run_bg("quiz_submit", _do, toast_ok=f"Score saved: {final_score} / {total}")
 
     nav_btns: List[ft.Control] = [
         ft.OutlinedButton("Prev", disabled=idx == 0, on_click=lambda _: (setattr(app, "quiz_index", max(0, idx - 1)), app.render())),
@@ -583,7 +608,7 @@ def build_quiz_player_view(app: "RecallFletApp") -> ft.Control:
         )
     else:
         nav_btns.append(
-            ft.FilledButton("Finish & Save Score", bgcolor=app.p.accent, color=app._on_primary(), on_click=submit_quiz)
+            busy_filled_button("Finish & Save Score", "Saving score…", app.is_busy("quiz_submit"), submit_quiz, app.p, app._on_primary())
         )
 
     return ft.Container(
@@ -653,26 +678,49 @@ def build_flashcards_section(app: "RecallFletApp") -> List[ft.Control]:
     ctype = str(card.get("cardType") or "concept")
 
     def rate(rating: str) -> None:
-        try:
-            app.client.review_flashcard(cid, rating)
-            app.fc_flipped = False
-            app.load_workspace()
-            if app.fc_index >= len(app.due_flashcards if app.fc_due_only else app.flashcards):
-                app.fc_index = 0
+        app.fc_flipped = False
+        target_list = app.due_flashcards if app.fc_due_only else app.flashcards
+        removed = [c for c in target_list if str(c.get("id") or "") == cid]
+        if app.fc_due_only:
+            app.due_flashcards = [c for c in app.due_flashcards if str(c.get("id") or "") != cid]
+        if app.fc_index >= max(1, len(app.due_flashcards if app.fc_due_only else app.flashcards)):
+            app.fc_index = 0
+        app.render()
+        app.toast(f"Rated {rating.capitalize()}")
+
+        def worker() -> None:
+            try:
+                app.client.review_flashcard(cid, rating)
+                app.refresh_flashcards()
+            except RecallAPIError as exc:
+                if app.fc_due_only and removed:
+                    app.due_flashcards.insert(0, removed[0])
+                app.toast(exc.message, is_error=True)
             app.render()
-            app.toast(f"Rated {rating.capitalize()}")
-        except RecallAPIError as exc:
-            app.toast(exc.message, is_error=True)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def delete_card(_: Any) -> None:
-        try:
-            app.client.delete_flashcard(cid)
-            app.fc_flipped = False
-            app.load_workspace()
+        prev_all = list(app.flashcards)
+        prev_due = list(app.due_flashcards)
+        app.flashcards = [c for c in app.flashcards if str(c.get("id") or "") != cid]
+        app.due_flashcards = [c for c in app.due_flashcards if str(c.get("id") or "") != cid]
+        app.fc_flipped = False
+        app.fc_index = 0
+        app.render()
+        app.toast("Flashcard deleted")
+
+        def worker() -> None:
+            try:
+                app.client.delete_flashcard(cid)
+                app.refresh_flashcards()
+            except RecallAPIError as exc:
+                app.flashcards = prev_all
+                app.due_flashcards = prev_due
+                app.toast(exc.message, is_error=True)
             app.render()
-            app.toast("Flashcard deleted")
-        except RecallAPIError as exc:
-            app.toast(exc.message, is_error=True)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     controls.append(
         app._card(
@@ -776,15 +824,18 @@ def build_pr_detail_view(app: "RecallFletApp") -> ft.Control:
         draft_f = app._tf(label="Proposed Markdown draft", value=str(pr.get("proposedContent") or ""), multiline=True, min_lines=14, max_lines=30)
 
         def save_draft(_: Any) -> None:
-            try:
-                updated = app.client.update_review(pid, proposed_content=draft_f.value or "", summary=sum_f.value or "")
-                app.active_pr = updated if isinstance(updated, dict) and updated.get("id") else {**pr, "proposedContent": draft_f.value or "", "summary": sum_f.value or ""}
+            if app.is_busy("pr_draft"):
+                return
+            summary_val = sum_f.value or ""
+            draft_val = draft_f.value or ""
+
+            def _do() -> None:
+                updated = app.client.update_review(pid, proposed_content=draft_val, summary=summary_val)
+                app.active_pr = updated if isinstance(updated, dict) and updated.get("id") else {**pr, "proposedContent": draft_val, "summary": summary_val}
                 app.pr_editing = False
-                app.load_workspace()
-                app.render()
-                app.toast("PR draft updated")
-            except RecallAPIError as exc:
-                app.toast(exc.message, is_error=True)
+                app.refresh_reviews()
+
+            app._run_bg("pr_draft", _do, toast_ok="PR draft updated")
 
         return ft.Container(
             expand=True,
@@ -792,6 +843,7 @@ def build_pr_detail_view(app: "RecallFletApp") -> ft.Control:
             content=ft.Column(
                 [
                     header,
+                    loading_bar(app.p) if app.is_busy("pr_draft") else ft.Container(),
                     ft.ListView(
                         expand=True,
                         padding=16,
@@ -801,8 +853,8 @@ def build_pr_detail_view(app: "RecallFletApp") -> ft.Control:
                             draft_f,
                             ft.Row(
                                 [
-                                    ft.OutlinedButton("Cancel", on_click=lambda _: (setattr(app, "pr_editing", False), app.render())),
-                                    ft.FilledButton("Save Draft", bgcolor=app.p.accent, color=app._on_primary(), on_click=save_draft),
+                                    ft.OutlinedButton("Cancel", disabled=app.is_busy("pr_draft"), on_click=lambda _: (setattr(app, "pr_editing", False), app.render())),
+                                    busy_filled_button("Save Draft", "Saving…", app.is_busy("pr_draft"), save_draft, app.p, app._on_primary()),
                                 ],
                                 spacing=8,
                             ),
@@ -824,13 +876,33 @@ def build_pr_detail_view(app: "RecallFletApp") -> ft.Control:
     elif status in ("approved", "merged"):
         actions.insert(0, ft.OutlinedButton("Revert Merge", on_click=lambda _: (app._pr_action("revert", pid), close())))
 
+    formula_flags = list(pr.get("formulaFlags") or [])
+    flagged_lines: Dict[int, str] = {}
+    for ff in formula_flags:
+        try:
+            ln = int(ff.get("line") or 0)
+            sev = str(ff.get("severity") or "warning")
+            if ln > 0 and (ln not in flagged_lines or sev == "error"):
+                flagged_lines[ln] = sev
+        except (TypeError, ValueError):
+            continue
+
     diff_lines: List[ft.Control] = []
+    add_cursor = 0
     for row in rows[:120]:
         rtype = str(row.get("type") or "context")
         txt = str(row.get("text") or "")
+        if rtype in ("add", "context"):
+            add_cursor += 1
+        row_sev = flagged_lines.get(add_cursor) if rtype in ("add", "context") else None
         prefix = "+" if rtype == "add" else ("-" if rtype == "remove" else " ")
-        bg = app.p.add_bg if rtype == "add" else (app.p.del_bg if rtype == "remove" else app.p.surface)
-        fg = app.p.add_ink if rtype == "add" else (app.p.del_ink if rtype == "remove" else app.p.ink)
+        if row_sev == "error":
+            bg, fg = app.p.del_bg, app.p.del_ink
+        elif row_sev == "warning":
+            bg, fg = app.p.amber_soft, app.p.amber
+        else:
+            bg = app.p.add_bg if rtype == "add" else (app.p.del_bg if rtype == "remove" else app.p.surface)
+            fg = app.p.add_ink if rtype == "add" else (app.p.del_ink if rtype == "remove" else app.p.ink)
         diff_lines.append(
             ft.Container(
                 bgcolor=bg,
@@ -856,6 +928,78 @@ def build_pr_detail_view(app: "RecallFletApp") -> ft.Control:
             )
         )
     ]
+    page_cov = pr.get("pageCoverage") or {}
+    if page_cov.get("has_gaps") and page_cov.get("message"):
+        body_items.append(
+            app._card(
+                ft.Row(
+                    [
+                        ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, size=18, color=app.p.amber),
+                        ft.Text(str(page_cov["message"]), size=12, color=app.p.amber, expand=True),
+                    ],
+                    spacing=8,
+                )
+            )
+        )
+    src_doc = pr.get("sourceDocument") or {}
+    if src_doc.get("id"):
+        src_url = f"{app.client.base_url.rstrip('/')}{src_doc.get('url') or ''}"
+        src_controls: List[ft.Control] = [
+            ft.Row(
+                [
+                    ft.Icon(ft.Icons.DESCRIPTION_OUTLINED, size=16, color=app.p.accent),
+                    ft.Text(f"Source: {src_doc.get('filename') or 'document'}", size=12, weight=ft.FontWeight.W_600, color=app.p.ink, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    ft.TextButton("Open original", url=src_url),
+                ],
+                spacing=6,
+            )
+        ]
+        preview_bytes = app.pr_source_preview_bytes.get(str(src_doc["id"]))
+        if preview_bytes and str(src_doc.get("mimeType") or "").startswith("image/"):
+            src_controls.append(
+                ft.Image(src=preview_bytes, fit=ft.BoxFit.CONTAIN, height=240, border_radius=RADIUS_MD)
+            )
+        body_items.append(app._card(ft.Column(src_controls, spacing=6)))
+
+    key_pts = pr.get("keyPoints") or {}
+    kp_formulas = list(key_pts.get("formulas") or [])
+    kp_defs = list(key_pts.get("definitions") or [])
+    kp_warns = list(key_pts.get("warnings") or [])
+    if kp_formulas or kp_defs or kp_warns:
+        kp_md_parts: List[str] = []
+        if kp_formulas:
+            kp_md_parts.append("**Formulas**\n" + "\n".join(f"- {f}" for f in kp_formulas))
+        if kp_defs:
+            kp_md_parts.append("**Definitions & Takeaways**\n" + "\n".join(f"- {d}" for d in kp_defs))
+        if kp_warns:
+            kp_md_parts.append("**Review Warnings**\n" + "\n".join(f"- {w}" for w in kp_warns))
+        body_items.append(
+            app._card(
+                ft.Column(
+                    [
+                        ft.Text("Key Points & Formulas", size=13, weight=ft.FontWeight.W_600, color=app.p.accent),
+                        ft.Markdown("\n\n".join(kp_md_parts), soft_line_break=True, selectable=True, md_style_sheet=app._markdown_style_sheet()),
+                    ],
+                    spacing=4,
+                )
+            )
+        )
+    if formula_flags:
+        flag_lines = [
+            f"- **Line {ff.get('line')} ({ff.get('page_ref', 'Page 1')}):** `{ff.get('formula', '')}` — {ff.get('reason', '')}"
+            for ff in formula_flags[:12]
+        ]
+        body_items.append(
+            app._card(
+                ft.Column(
+                    [
+                        ft.Text(f"Formula Checks ({len(formula_flags)})", size=13, weight=ft.FontWeight.W_600, color=app.p.amber),
+                        ft.Markdown("\n".join(flag_lines), soft_line_break=True, md_style_sheet=app._markdown_style_sheet()),
+                    ],
+                    spacing=4,
+                )
+            )
+        )
     if app.pr_prism_busy:
         body_items.append(app._card(ft.Row([ft.ProgressRing(width=16, height=16, stroke_width=2), ft.Text("Running Sarvam Prism check...", size=12, color=app.p.muted)], spacing=8)))
     if app.pr_prism_result:
@@ -880,27 +1024,28 @@ def build_math_verifier_card(app: "RecallFletApp") -> ft.Control:
 
     def verify(_: Any) -> None:
         raw = (expr_f.value or "").strip()
-        if not raw:
+        if not raw or app.is_busy("math"):
             return
         app.math_input = raw
-        try:
-            if "," in raw:
+        nums = None
+        if "," in raw:
+            try:
                 nums = [float(x.strip()) for x in raw.split(",") if x.strip()]
-                res = app.client.validate_math(numbers=nums)
-            else:
-                res = app.client.validate_math(expression=raw)
+            except ValueError:
+                app.toast("Enter valid numbers or expression", is_error=True)
+                return
+
+        def _do() -> None:
+            res = app.client.validate_math(numbers=nums) if nums is not None else app.client.validate_math(expression=raw)
             app.math_result = " · ".join(f"{k}: {v}" for k, v in res.items() if k not in ("sorted", "frequencies"))
-            app.render()
-        except ValueError:
-            app.toast("Enter valid numbers or expression", is_error=True)
-        except RecallAPIError as exc:
-            app.toast(exc.message, is_error=True)
+
+        app._run_bg("math", _do)
 
     return app._card(
         ft.Column(
             [
                 ft.Text("Python Math & Stats Verifier", size=14, weight=ft.FontWeight.W_600, color=app.p.ink),
-                ft.Row([expr_f, ft.FilledButton("Verify", bgcolor=app.p.accent, color=app._on_primary(), on_click=verify)], spacing=6),
+                ft.Row([expr_f, busy_filled_button("Verify", "Verifying…", app.is_busy("math"), verify, app.p, app._on_primary())], spacing=6),
                 ft.Text(app.math_result, font_family=FONT_MONO, size=11, color=app.p.accent, selectable=True)
                 if app.math_result
                 else ft.Container(),

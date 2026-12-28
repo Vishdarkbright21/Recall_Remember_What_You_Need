@@ -264,6 +264,8 @@ window.RecallExtensions = (() => {
             if (tutorAudioUrl) URL.revokeObjectURL(tutorAudioUrl);
             tutorAudioUrl = u;
           });
+        } else if (res.tts_notice) {
+          showToast(res.tts_notice, "");
         }
       } catch (err) {
         showToast(err.message, "error");

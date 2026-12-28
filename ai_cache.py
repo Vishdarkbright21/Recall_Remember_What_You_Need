@@ -2,7 +2,6 @@ import base64
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -27,27 +26,6 @@ _CUSTOM_CACHE_GET: ContextVar[Optional[Callable[[str], Optional[Dict[str, Any]]]
 _CUSTOM_CACHE_SET: ContextVar[Optional[Callable[..., None]]] = ContextVar(
     "recall_custom_cache_set", default=None
 )
-_CUSTOM_TTS_GET: ContextVar[Optional[Callable[[str], Optional[Dict[str, Any]]]]] = ContextVar(
-    "recall_custom_tts_get", default=None
-)
-_CUSTOM_TTS_SET: ContextVar[Optional[Callable[..., None]]] = ContextVar(
-    "recall_custom_tts_set", default=None
-)
-
-
-@contextmanager
-def use_custom_tts_cache(
-    getter: Callable[[str], Optional[Dict[str, Any]]],
-    setter: Callable[..., None],
-) -> Iterator[None]:
-    """Route get_tts/set_tts to a tenant-scoped cache (per-user WAV storage)."""
-    tok_get = _CUSTOM_TTS_GET.set(getter)
-    tok_set = _CUSTOM_TTS_SET.set(setter)
-    try:
-        yield
-    finally:
-        _CUSTOM_TTS_GET.reset(tok_get)
-        _CUSTOM_TTS_SET.reset(tok_set)
 
 
 @contextmanager
@@ -224,89 +202,8 @@ def set_json(
             conn.close()
 
 
-def _user_tts_dir(user_id: str) -> Path:
-    tenant_hash = hashlib.sha256((user_id or "anon").encode("utf-8")).hexdigest()[:24]
-    return TTS_CACHE_DIR / "users" / tenant_hash
-
-
-def get_user_tts(user_id: str, cache_key: str) -> Optional[Dict[str, Any]]:
-    if not re.fullmatch(r"[0-9a-f]{64}", cache_key or ""):
-        return None
-    now = _now()
-    user_dir = _user_tts_dir(user_id)
-    wav_path = user_dir / f"{cache_key}.wav"
-    meta_path = user_dir / f"{cache_key}.json"
-    with _LOCK:
-        if not wav_path.is_file() or not meta_path.is_file():
-            return None
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if float(meta.get("expires_at") or 0) <= now:
-                wav_path.unlink(missing_ok=True)
-                meta_path.unlink(missing_ok=True)
-                return None
-            audio_bytes = wav_path.read_bytes()
-            if not audio_bytes:
-                return None
-            os.utime(wav_path, (now, now))
-            result = {k: v for k, v in meta.items() if k != "expires_at"}
-            result["audio_base64"] = base64.b64encode(audio_bytes).decode("ascii")
-            return result
-        except Exception:
-            return None
-
-
-def set_user_tts(
-    user_id: str,
-    cache_key: str,
-    model: str,
-    result: Dict[str, Any],
-    *,
-    ttl_sec: float = 30 * 24 * 3600,
-    max_bytes: int = DEFAULT_MAX_BYTES,
-) -> None:
-    if not re.fullmatch(r"[0-9a-f]{64}", cache_key or ""):
-        return
-    audio_b64 = str(result.get("audio_base64") or "")
-    if not audio_b64:
-        return
-    try:
-        audio_bytes = base64.b64decode(audio_b64)
-    except Exception:
-        return
-    if not audio_bytes:
-        return
-    now = _now()
-    user_dir = _user_tts_dir(user_id)
-    meta = {k: v for k, v in result.items() if k != "audio_base64"}
-    meta["model"] = model
-    meta["expires_at"] = now + ttl_sec
-    with _LOCK:
-        user_dir.mkdir(parents=True, exist_ok=True)
-        wav_path = user_dir / f"{cache_key}.wav"
-        meta_path = user_dir / f"{cache_key}.json"
-        wav_tmp = wav_path.with_suffix(".tmp")
-        meta_tmp = meta_path.with_suffix(".tmp")
-        wav_tmp.write_bytes(audio_bytes)
-        os.replace(wav_tmp, wav_path)
-        meta_tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-        os.replace(meta_tmp, meta_path)
-        wavs = sorted(user_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime)
-        total = sum(p.stat().st_size for p in wavs)
-        for p in wavs:
-            if total <= max_bytes:
-                break
-            try:
-                sz = p.stat().st_size
-                p.unlink(missing_ok=True)
-                p.with_suffix(".json").unlink(missing_ok=True)
-                total -= sz
-            except OSError:
-                pass
-
-
 def get_tts(cache_key: str) -> Optional[Dict[str, Any]]:
-    custom_get = _CUSTOM_TTS_GET.get()
+    custom_get = _CUSTOM_CACHE_GET.get()
     if custom_get is not None:
         return custom_get(cache_key)
     if _GLOBAL_CACHE_DISABLED.get():
@@ -350,9 +247,9 @@ def set_tts(
     ttl_sec: float = 30 * 24 * 3600,
     max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> None:
-    custom_set = _CUSTOM_TTS_SET.get()
+    custom_set = _CUSTOM_CACHE_SET.get()
     if custom_set is not None:
-        custom_set(cache_key, model, result, ttl_sec=ttl_sec)
+        custom_set(cache_key, "tts", model, result, ttl_sec=ttl_sec)
         return
     if _GLOBAL_CACHE_DISABLED.get():
         return

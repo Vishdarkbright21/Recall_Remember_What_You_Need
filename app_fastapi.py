@@ -5,7 +5,7 @@ import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
-from urllib.parse import unquote
+from urllib.parse import quote, unquote, urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -30,7 +30,7 @@ from document_ai_service import (
 )
 from env_config import load_env
 from mcp_server import TOOLS as MCP_TOOLS
-from pdf_service import MAX_PDF_BYTES, extract_chapters_from_pdf
+from pdf_service import MAX_PDF_BYTES, extract_chapters_from_pdf, extract_chapters_from_pdf_with_meta
 from pg_store import DEFAULT_SESSION_TTL_SEC, DuplicateEmailError, PostgresRecallStore
 from recall_store import ConflictError, NotFoundError, StoreError
 from remote_mcp import REMOTE_MCP_TOOLS, handle_mcp_request
@@ -159,20 +159,6 @@ def _error_response(status: int, message: str, *, code: Optional[str] = None) ->
 
 def _run_with_user_key(user_key: str, fn: Callable[[], Any]) -> Any:
     with ai_cache.disable_global_cache(), sarvam_service.use_api_key(user_key, strict=True):
-        return fn()
-
-
-def _run_with_user_key_and_tts_cache(user_id: str, user_key: str, fn: Callable[[], Any]) -> Any:
-    """Run Sarvam call with BYOK key and strict per-user persistent Bulbul WAV cache."""
-    getter = lambda key: ai_cache.get_user_tts(user_id, key)
-    setter = lambda key, model, payload, ttl_sec=30 * 24 * 3600: ai_cache.set_user_tts(
-        user_id, key, model, payload, ttl_sec=ttl_sec
-    )
-    with (
-        ai_cache.disable_global_cache(),
-        ai_cache.use_custom_tts_cache(getter, setter),
-        sarvam_service.use_api_key(user_key, strict=True),
-    ):
         return fn()
 
 
@@ -307,8 +293,21 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 return {**sess, "auth_type": "cookie"}
         return None
 
+    def _check_auth_csrf_origin(request: Request, *, require_json: bool = True) -> Optional[JSONResponse]:
+        if require_json:
+            ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return _error_response(415, "Content-Type must be application/json.", code="unsupported_media_type")
+        origin = (request.headers.get("origin") or request.headers.get("referer") or "").strip()
+        if origin:
+            req_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip().lower()
+            origin_host = (urlparse(origin).netloc or "").strip().lower()
+            if req_host and origin_host and origin_host != req_host:
+                return _error_response(403, "Cross-origin auth request rejected.", code="origin_mismatch")
+        return None
+
     async def require_user(request: Request) -> Dict[str, Any]:
-        ctx = _resolve_session_or_token(request)
+        ctx = await run_in_threadpool(lambda: _resolve_session_or_token(request))
         if not ctx:
             raise HTTPException(status_code=401, detail={"error": "Authentication required.", "code": "unauthorized"})
         uid = ctx["user_id"]
@@ -375,8 +374,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
     @app.get("/api/health")
     async def health(request: Request):
         st = get_store()
-        ctx = _resolve_session_or_token(request)
-        key_meta = _effective_api_key_meta(ctx["user_id"] if ctx else None)
+        ctx = await run_in_threadpool(lambda: _resolve_session_or_token(request))
+        key_meta = await run_in_threadpool(lambda: _effective_api_key_meta(ctx["user_id"] if ctx else None))
         db_ok = await run_in_threadpool(st.ping)
         return {
             "ok": db_ok,
@@ -408,17 +407,18 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
 
     @app.get("/api/auth/me")
     async def auth_me(request: Request):
-        ctx = _resolve_session_or_token(request)
+        ctx = await run_in_threadpool(lambda: _resolve_session_or_token(request))
         if not ctx:
+            anon_key_meta = await run_in_threadpool(lambda: _effective_api_key_meta(None))
             return {
                 "auth_required": True,
                 "multi_user": True,
                 "authenticated": False,
                 "user": None,
                 "csrf_token": None,
-                "api_key": _effective_api_key_meta(None),
+                "api_key": anon_key_meta,
             }
-        key_meta = _effective_api_key_meta(ctx["user_id"])
+        key_meta = await run_in_threadpool(lambda: _effective_api_key_meta(ctx["user_id"]))
         return {
             "auth_required": True,
             "multi_user": True,
@@ -434,6 +434,9 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
 
     @app.post("/api/auth/signup")
     async def auth_signup(request: Request):
+        csrf_err = _check_auth_csrf_origin(request, require_json=True)
+        if csrf_err:
+            return csrf_err
         ip = _client_ip(request)
         if not rate_limiter.allow(f"signup:{ip}", SIGNUP_RATE_LIMIT_PER_HOUR, 3600.0):
             return _error_response(429, "Too many signup attempts. Please try again later.")
@@ -447,13 +450,14 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             raw_tok, csrf_tok, _ = await run_in_threadpool(lambda: st.create_session(user["id"]))
         except Exception as exc:
             return _map_exception(exc)
+        key_meta = await run_in_threadpool(lambda: _effective_api_key_meta(user["id"]))
         resp = JSONResponse(
             status_code=201,
             content={
                 "authenticated": True,
                 "user": user,
                 "csrf_token": csrf_tok,
-                "api_key": _effective_api_key_meta(user["id"]),
+                "api_key": key_meta,
             },
         )
         _session_cookie_set(resp, request, raw_tok)
@@ -461,6 +465,9 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
 
     @app.post("/api/auth/login")
     async def auth_login(request: Request):
+        csrf_err = _check_auth_csrf_origin(request, require_json=True)
+        if csrf_err:
+            return csrf_err
         ip = _client_ip(request)
         body = await _json_body(request)
         email = str(body.get("email") or body.get("username") or "").strip().lower()
@@ -487,6 +494,9 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
 
     @app.post("/api/auth/logout")
     async def auth_logout(request: Request):
+        csrf_err = _check_auth_csrf_origin(request, require_json=False)
+        if csrf_err:
+            return csrf_err
         cookie_tok = request.cookies.get(SESSION_COOKIE_NAME) or ""
         if cookie_tok:
             await run_in_threadpool(lambda: get_store().delete_session(cookie_tok))
@@ -841,10 +851,14 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 return _error_response(404, "Stored file content is unavailable.", code="not_found")
             mime = item.get("mimeType") or "application/octet-stream"
             safe_name = library_utils.sanitize_filename(item.get("filename") or "download", "download")
+            ascii_fallback = safe_name.encode("ascii", "ignore").decode("ascii").strip().replace('"', "_")
+            if not ascii_fallback or ascii_fallback.startswith("."):
+                ext = safe_name.rsplit(".", 1)[1].encode("ascii", "ignore").decode("ascii") if "." in safe_name else ""
+                ascii_fallback = f"download.{ext}" if ext else "download"
             is_inline = (not download) and mime in library_utils.ALLOWED_PREVIEW_MIMES
             disp = "inline" if is_inline else "attachment"
             headers: Dict[str, str] = {
-                "Content-Disposition": f'{disp}; filename="{safe_name}"',
+                "Content-Disposition": f"{disp}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(safe_name, safe='')}",
                 "X-Content-Type-Options": "nosniff",
             }
             if is_inline:
@@ -985,13 +999,60 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         except Exception as exc:
             return _map_exception(exc)
 
+    def _enrich_proposal_review(uid: str, pr: Dict[str, Any]) -> Dict[str, Any]:
+        enriched = dict(pr)
+        proposed = str(enriched.get("proposedContent") or "")
+        expected_pages: Optional[int] = None
+        source_total_pages: Optional[int] = None
+        source = str(enriched.get("source") or "").lower()
+        has_page_headers = bool(re.search(r"^#{1,3}\s+Page\s+\d+\b", proposed, re.IGNORECASE | re.MULTILINE))
+        doc_id = enriched.get("sourceDocumentId")
+        if doc_id:
+            try:
+                st = get_store()
+                if hasattr(st, "get_document"):
+                    doc = st.get_document(uid, str(doc_id))
+                    if doc:
+                        mime = str(doc.get("mimeType") or "")
+                        enriched["sourceDocument"] = {
+                            "id": doc["id"],
+                            "filename": doc.get("filename") or doc.get("title") or "source",
+                            "mimeType": mime,
+                            "url": f"/api/documents/{doc['id']}/content",
+                        }
+                        if mime == "application/pdf" and hasattr(st, "get_document_content"):
+                            import io as _io
+                            from pypdf import PdfReader as _PdfReader
+                            content_res = st.get_document_content(uid, str(doc_id))
+                            if isinstance(content_res, dict):
+                                pdf_bytes = content_res.get("data")
+                            elif isinstance(content_res, tuple):
+                                pdf_bytes = content_res[0]
+                            else:
+                                pdf_bytes = content_res
+                            if pdf_bytes:
+                                source_total_pages = len(_PdfReader(_io.BytesIO(pdf_bytes)).pages)
+                                if source in ("doc-ai-vision", "doc-ai-extract") or has_page_headers:
+                                    expected_pages = source_total_pages
+            except Exception:
+                pass
+        coverage = learning_engine.check_page_coverage(proposed, expected_pages=expected_pages)
+        if source_total_pages is not None and expected_pages is None:
+            coverage["source_total_pages"] = source_total_pages
+            coverage["scoped"] = True
+        enriched["pageCoverage"] = coverage
+        enriched["formulaFlags"] = learning_engine.check_formula_confidence(proposed)
+        enriched["keyPoints"] = learning_engine.extract_key_points_and_formulas(proposed)
+        return enriched
+
     @app.get("/api/reviews/{proposal_id:path}")
     async def api_get_review(proposal_id: str, user: Dict[str, Any] = Depends(require_user)):
         st = get_store()
         if not proposal_id:
-            return {"proposals": st.get_book(user["user_id"])["proposals"]}
+            return {"proposals": await run_in_threadpool(lambda: st.get_book(user["user_id"])["proposals"])}
         try:
-            return await run_in_threadpool(lambda: st.get_proposal(user["user_id"], proposal_id))
+            pr = await run_in_threadpool(lambda: st.get_proposal(user["user_id"], proposal_id))
+            return await run_in_threadpool(lambda: _enrich_proposal_review(user["user_id"], pr))
         except Exception as exc:
             return _map_exception(exc)
 
@@ -1223,8 +1284,15 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 }
             else:
                 try:
-                    extracted = await run_in_threadpool(lambda: extract_chapters_from_pdf(pdf_bytes, filename=filename, pages_per_chapter=pages_per))
-                    draft_items = [{"title": c.title, "content": c.content, "source_pages": c.source_pages, "source_type": "pdf"} for c in extracted]
+                    pdf_res = await run_in_threadpool(lambda: extract_chapters_from_pdf_with_meta(pdf_bytes, filename=filename, pages_per_chapter=pages_per))
+                    draft_items = [{"title": c.title, "content": c.content, "source_pages": c.source_pages, "source_type": "pdf"} for c in pdf_res["chapters"]]
+                    if pdf_res.get("truncated"):
+                        ocr_meta = {
+                            "truncated": True,
+                            "total_pages": pdf_res["total_pages"],
+                            "processed_pages": pdf_res["processed_pages"],
+                            "warning": pdf_res["warning"],
+                        }
                 except ValueError as pdf_err:
                     if "no selectable text found" not in str(pdf_err).lower():
                         raise
@@ -1543,6 +1611,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                 "language_code": extracted["language_code"],
                 "pages_read": extracted.get("pages_read"),
                 "page_modes": extracted.get("page_modes"),
+                "page_coverage": extracted.get("page_coverage"),
+                "formula_flags": extracted.get("formula_flags"),
                 "avg_confidence": extracted["avg_confidence"],
                 "field_annotations": extracted["field_annotations"],
                 "result": extracted["result"],
@@ -1726,7 +1796,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         try:
             key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
             return await run_in_threadpool(
-                lambda: _run_with_user_key_and_tts_cache(
+                lambda: _run_with_user_key_and_cache(
+                    get_store(),
                     user["user_id"],
                     key,
                     lambda: synthesize_speech(
@@ -1735,6 +1806,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                         speaker=str(body.get("speaker") or ""),
                         pace=float(body.get("pace") or 1.0),
                         dict_id=str(body.get("dict_id") or ""),
+                        codec=str(body.get("codec") or "mp3"),
                     ),
                 )
             )
@@ -1761,7 +1833,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                     lambda: grade_spoken_answer(
                         title, content,
                         str(body.get("question") or ""),
-                        str(body.get("answer") or ""),
+                        str(body.get("answer") or body.get("spoken_answer") or ""),
                         language=str(body.get("language") or "en-IN"),
                         model=body.get("model"),
                     ),
@@ -1821,7 +1893,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
             _cid, title, content = await run_in_threadpool(lambda: _chapter_or_body(user["user_id"], body))
             return await run_in_threadpool(
-                lambda: _run_with_user_key_and_tts_cache(
+                lambda: _run_with_user_key_and_cache(
+                    get_store(),
                     user["user_id"],
                     key,
                     lambda: voice_tutor_turn(
@@ -2355,6 +2428,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             def grade_all():
                 from datetime import datetime, timezone
                 results = []
+                pending_events = []
                 earned_total = 0.0
                 possible_total = 0.0
                 weak_labels = []
@@ -2404,16 +2478,15 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                         "topicLabel": q.get("topic_label", ""),
                         **res,
                     })
-                    st.record_learning_event(
-                        uid,
-                        chapter_id=asmt.get("chapterId") or "",
-                        topic_id=q.get("topic_id") or None,
-                        event_type=ev_type,
-                        score_pct=float(res["score_pct"]),
-                        marks_earned=float(res["marks_earned"]),
-                        marks_possible=float(res["marks_possible"]),
-                        meta={"assessment_id": assessment_id, "question_id": qid},
-                    )
+                    pending_events.append({
+                        "chapter_id": asmt.get("chapterId") or "",
+                        "topic_id": q.get("topic_id") or None,
+                        "event_type": ev_type,
+                        "score_pct": float(res["score_pct"]),
+                        "marks_earned": float(res["marks_earned"]),
+                        "marks_possible": float(res["marks_possible"]),
+                        "meta": {"assessment_id": assessment_id, "question_id": qid},
+                    })
                 pct = round((earned_total / possible_total) * 100.0, 1) if possible_total > 0 else 0.0
                 attempt = {
                     "submittedAt": datetime.now(timezone.utc).isoformat(),
@@ -2424,6 +2497,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                     "weakTopicLabels": sorted(set(weak_labels)),
                 }
                 saved = st.record_assessment_attempt(uid, assessment_id, attempt)
+                for ev in pending_events:
+                    st.record_learning_event(uid, **ev)
                 return {"assessment": saved, "attempt": attempt}
 
             return await run_in_threadpool(grade_all)

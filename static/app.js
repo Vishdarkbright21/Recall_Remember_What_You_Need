@@ -25,13 +25,17 @@
     return safe ? `${PREFS_KEY}_${safe}` : PREFS_KEY;
   }
 
+  function isMobileViewport() {
+    return typeof window !== "undefined" && window.matchMedia("(max-width: 860px)").matches;
+  }
+
   function loadPrefs(userId = null) {
     const defaults = {
       theme: "light",
       language: "en-IN",
       activeChapterId: null,
       activeCollectionId: null,
-      collectionPanelHidden: false,
+      collectionPanelHidden: isMobileViewport(),
       collapsedSections: {},
       readerMode: "original",
       translateStyle: "formal",
@@ -41,6 +45,7 @@
       speaker: "ritu_hi_edtech",
       pace: "1.0",
       model: "sarvam-105b",
+      explainFast: false,
       dictId: "",
       leftCollapsed: false,
       rightCollapsed: false
@@ -49,7 +54,9 @@
       const parsed = JSON.parse(localStorage.getItem(prefsStorageKey(userId)) || "{}");
       delete parsed.translations;
       delete parsed.explanations;
-      return { ...defaults, ...parsed };
+      const merged = { ...defaults, ...parsed };
+      if (isMobileViewport()) merged.collectionPanelHidden = true;
+      return merged;
     } catch {
       return defaults;
     }
@@ -72,6 +79,7 @@
   let aiViewCache = new Map();
   let csrfToken = null;
   let authRequired = false;
+  let isAuthenticated = false;
   let multiUserMode = false;
   let currentUser = null;
   let authMode = "login";
@@ -95,6 +103,7 @@
   let ttsChunkIndex = 0;
   let ttsActive = false;
   let ttsLanguage = "en-IN";
+  const ttsPrefetchInFlight = new Map();
   let recallRecorder = null;
   let recallChunks = [];
   let searchQuery = "";
@@ -121,6 +130,7 @@
     ttsChunks = [];
     ttsChunkIndex = 0;
     ttsActive = false;
+    ttsPrefetchInFlight.clear();
     if (activeTtsBlobUrl) {
       try { URL.revokeObjectURL(activeTtsBlobUrl); } catch {}
       activeTtsBlobUrl = null;
@@ -284,6 +294,29 @@
     el("theme-toggle").textContent = `Theme: ${prefs.theme.charAt(0).toUpperCase() + prefs.theme.slice(1)}`;
   }
 
+  function syncTtsAvailability() {
+    const langMeta = window.RecallTranslate?.findLang
+      ? window.RecallTranslate.findLang(prefs.language)
+      : languages.find((l) => l.code === prefs.language);
+    const ttsOk = !(langMeta && langMeta.tts_supported === false);
+    const ttsBtn = el("tts-btn");
+    if (ttsBtn) {
+      ttsBtn.disabled = !ttsOk;
+      ttsBtn.setAttribute("aria-disabled", String(!ttsOk));
+      ttsBtn.title = ttsOk
+        ? "Read aloud (Sarvam Bulbul TTS)"
+        : `${langMeta.label} supports translation & text chat. Read Aloud (Bulbul TTS) is available for 11 languages.`;
+    }
+    const speakToggle = el("tutor-speak-toggle");
+    if (speakToggle) {
+      speakToggle.disabled = !ttsOk;
+      if (!ttsOk) speakToggle.checked = false;
+      speakToggle.title = ttsOk
+        ? "Auto-speak reply with Sarvam Bulbul TTS"
+        : `${langMeta.label} replies in text only (Bulbul TTS supports 11 languages).`;
+    }
+  }
+
   function populateLanguages() {
     const select = el("language-select");
     select.innerHTML = languages.map((l) => `<option value="${escapeHtml(l.code)}">${escapeHtml(l.label)}</option>`).join("");
@@ -292,6 +325,7 @@
     el("pace-select").value = prefs.pace || "1.0";
     if (window.RecallTranslate?.syncQuickSelectors) window.RecallTranslate.syncQuickSelectors();
     populateVoices(true);
+    syncTtsAvailability();
   }
 
   function populateVoices(autoSwitch = false) {
@@ -401,6 +435,7 @@
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
       authRequired = true;
+      isAuthenticated = false;
       showAuthOverlay(true);
       throw httpError(data.error || "Authentication required.", 401, data.code);
     }
@@ -423,6 +458,7 @@
     const data = await res.json().catch(() => ({}));
     if (res.status === 401 && path !== "/api/auth/login" && path !== "/api/auth/signup") {
       authRequired = true;
+      isAuthenticated = false;
       showAuthOverlay(true);
       throw httpError(data.error || "Authentication required.", 401, data.code);
     }
@@ -492,13 +528,16 @@
       el("logout-btn").hidden = !authRequired || !me.authenticated;
       if (el("settings-btn")) el("settings-btn").hidden = !multiUserMode || !me.authenticated;
       if (authRequired && !me.authenticated) {
+        isAuthenticated = false;
         setAuthMode("login");
         showAuthOverlay(true);
         return false;
       }
+      isAuthenticated = true;
       showAuthOverlay(false);
       return true;
     } catch {
+      isAuthenticated = true;
       return true;
     }
   }
@@ -570,6 +609,7 @@
 
   let syncInFlight = null;
   async function syncBook(silent = true) {
+    if (!isAuthenticated) return;
     if (syncInFlight) return syncInFlight;
     syncInFlight = (async () => {
       try {
@@ -612,6 +652,66 @@
       rightBtn.setAttribute("aria-pressed", String(rightClosed));
       rightBtn.title = rightClosed ? "Show AI panel (Ctrl+J)" : "Collapse AI panel (Ctrl+J)";
     }
+    syncMobileBackdrop();
+  }
+
+  function syncMobileBackdrop() {
+    const mobile = isMobileViewport();
+    const sidebar = el("sidebar");
+    const studyPanel = el("study-panel");
+    const colPanel = el("collection-panel");
+    const backdrop = el("mobile-backdrop");
+    const sidebarOpen = Boolean(mobile && sidebar?.classList.contains("open"));
+    const studyOpen = Boolean(mobile && studyPanel?.classList.contains("open"));
+    const colOpen = Boolean(mobile && colPanel && !colPanel.hidden);
+    const anyOpen = sidebarOpen || studyOpen || colOpen;
+    if (backdrop) backdrop.hidden = !anyOpen;
+    document.body.classList.toggle("drawer-open", anyOpen);
+    const mobileStudyBtn = el("mobile-study-toggle");
+    if (mobileStudyBtn) mobileStudyBtn.setAttribute("aria-pressed", String(studyOpen));
+    const menuBtn = el("menu-toggle");
+    if (menuBtn) menuBtn.setAttribute("aria-pressed", String(sidebarOpen));
+  }
+
+  function closeMobileSidebar() {
+    el("sidebar")?.classList.remove("open");
+    syncMobileBackdrop();
+  }
+
+  function closeMobileStudyPanel() {
+    el("study-panel")?.classList.remove("open");
+    syncMobileBackdrop();
+  }
+
+  function closeMobileDrawers() {
+    window.RecallLibrary?.closeMenus?.();
+    el("sidebar")?.classList.remove("open");
+    el("study-panel")?.classList.remove("open");
+    if (isMobileViewport() && !prefs.collectionPanelHidden) {
+      prefs.collectionPanelHidden = true;
+      window.RecallLibrary?.renderCollectionPanel?.();
+    }
+    syncMobileBackdrop();
+  }
+
+  function openMobileSidebar() {
+    el("study-panel")?.classList.remove("open");
+    if (isMobileViewport() && !prefs.collectionPanelHidden) {
+      prefs.collectionPanelHidden = true;
+      window.RecallLibrary?.renderCollectionPanel?.();
+    }
+    el("sidebar")?.classList.add("open");
+    syncMobileBackdrop();
+  }
+
+  function openMobileStudyPanel() {
+    el("sidebar")?.classList.remove("open");
+    if (isMobileViewport() && !prefs.collectionPanelHidden) {
+      prefs.collectionPanelHidden = true;
+      window.RecallLibrary?.renderCollectionPanel?.();
+    }
+    el("study-panel")?.classList.add("open");
+    syncMobileBackdrop();
   }
 
   function updateTopbar() {
@@ -839,12 +939,61 @@
     el("pr-summary").textContent = pr.summary;
     el("pr-rationale").textContent = pr.rationale;
     el("pr-stale-warning").hidden = !pr.hasConflict;
+
+    const covWarn = el("pr-coverage-warning");
+    if (covWarn) {
+      if (pr.pageCoverage?.has_gaps && pr.pageCoverage.message) {
+        covWarn.textContent = pr.pageCoverage.message;
+        covWarn.hidden = false;
+      } else {
+        covWarn.hidden = true;
+      }
+    }
+
+    const formulaFlags = Array.isArray(pr.formulaFlags) ? pr.formulaFlags : [];
+    const flaggedLines = new Set(formulaFlags.map((f) => Number(f.line)));
+    const fWarn = el("pr-formula-warnings");
+    if (fWarn) {
+      if (formulaFlags.length) {
+        const items = formulaFlags.slice(0, 6).map((f) => `<li><strong>${escapeHtml(f.page_ref || "Page 1")} (line ${escapeHtml(String(f.line))}):</strong> ${escapeHtml(f.reason)} <code>${escapeHtml(f.formula)}</code></li>`).join("");
+        const more = formulaFlags.length > 6 ? `<li class="muted">+${formulaFlags.length - 6} more flagged line(s).</li>` : "";
+        fWarn.innerHTML = `<strong>${formulaFlags.length} formula line${formulaFlags.length === 1 ? "" : "s"} flagged for review:</strong><ul>${items}${more}</ul>`;
+        fWarn.hidden = false;
+      } else {
+        fWarn.hidden = true;
+        fWarn.innerHTML = "";
+      }
+    }
+
+    const prCard = document.querySelector(".pr-card");
+    const splitEl = el("pr-review-split");
+    const sourcePane = el("pr-source-pane");
+    const sourceBody = el("pr-source-body");
+    const srcDoc = pr.sourceDocument || null;
+    if (sourcePane && sourceBody && srcDoc?.url) {
+      const isImg = /^image\//i.test(srcDoc.mimeType || "");
+      el("pr-source-filename").textContent = srcDoc.filename || "Source file";
+      el("pr-source-open-link").href = srcDoc.url;
+      sourceBody.innerHTML = isImg
+        ? `<img src="${escapeHtml(srcDoc.url)}" alt="${escapeHtml(srcDoc.filename || "Source image")}" class="pr-source-img" />`
+        : `<iframe src="${escapeHtml(srcDoc.url)}" title="${escapeHtml(srcDoc.filename || "Source PDF")}" class="pr-source-iframe"></iframe>`;
+      sourcePane.hidden = false;
+      splitEl?.classList.add("has-source");
+      prCard?.classList.add("has-source");
+    } else if (sourcePane && sourceBody) {
+      sourcePane.hidden = true;
+      sourceBody.innerHTML = "";
+      splitEl?.classList.remove("has-source");
+      prCard?.classList.remove("has-source");
+    }
+
     el("pr-draft-editor").hidden = true;
 
     el("diff-table").innerHTML = (pr.diff?.rows || []).map((row) => {
-      const cls = row.type === "add" ? "add" : row.type === "delete" ? "delete" : "equal";
+      const baseCls = row.type === "add" ? "add" : row.type === "delete" ? "delete" : "equal";
+      const flagCls = row.new_line != null && flaggedLines.has(Number(row.new_line)) ? " formula-flag" : "";
       const sig = row.type === "add" ? "+" : row.type === "delete" ? "-" : " ";
-      return `<tr class="${cls}"><td class="ln">${row.old_line ?? ""}</td><td class="ln">${row.new_line ?? ""}</td><td class="sig">${sig}</td><td>${escapeHtml(row.text)}</td></tr>`;
+      return `<tr class="${baseCls}${flagCls}"><td class="ln">${row.old_line ?? ""}</td><td class="ln">${row.new_line ?? ""}</td><td class="sig">${sig}</td><td>${escapeHtml(row.text)}</td></tr>`;
     }).join("");
 
     el("pr-card-actions").hidden = pr.status !== "pending";
@@ -981,9 +1130,12 @@
     }
   }
 
-  function switchTab(tabName) {
+  function switchTab(tabName, opts = {}) {
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tabName));
     document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+    if (isMobileViewport() && opts.openPanel !== false) {
+      openMobileStudyPanel();
+    }
   }
 
   async function handlePdfUpload(file) {
@@ -1237,11 +1389,36 @@
       setView("pr");
       await renderPrView();
     }
-    el("sidebar").classList.remove("open");
+    closeMobileSidebar();
   }
 
   function wireEvents() {
-    el("menu-toggle").onclick = () => el("sidebar").classList.toggle("open");
+    el("menu-toggle").onclick = () => {
+      if (el("sidebar").classList.contains("open")) closeMobileSidebar();
+      else openMobileSidebar();
+    };
+    if (el("close-sidebar-btn")) {
+      el("close-sidebar-btn").onclick = () => closeMobileSidebar();
+    }
+    if (el("mobile-study-toggle")) {
+      el("mobile-study-toggle").onclick = () => {
+        if (el("study-panel")?.classList.contains("open")) closeMobileStudyPanel();
+        else openMobileStudyPanel();
+      };
+    }
+    if (el("close-study-panel-btn")) {
+      el("close-study-panel-btn").onclick = () => closeMobileStudyPanel();
+    }
+    if (el("mobile-backdrop")) {
+      el("mobile-backdrop").onclick = () => closeMobileDrawers();
+    }
+    window.addEventListener("resize", () => {
+      if (!isMobileViewport()) {
+        el("sidebar")?.classList.remove("open");
+        el("study-panel")?.classList.remove("open");
+      }
+      syncMobileBackdrop();
+    });
     if (el("toggle-left-sidebar-btn")) {
       el("toggle-left-sidebar-btn").onclick = () => {
         prefs.leftCollapsed = !prefs.leftCollapsed;
@@ -1267,12 +1444,22 @@
         prefs.rightCollapsed = !prefs.rightCollapsed;
         savePrefs();
         applyPanelLayout();
+      } else if (e.key === "Escape") {
+        const settingsOv = el("settings-overlay");
+        if (settingsOv && !settingsOv.hidden) {
+          settingsOv.hidden = true;
+          return;
+        }
+        const anyModalOpen = Array.from(document.querySelectorAll(".auth-overlay")).some((ov) => !ov.hidden);
+        if (!anyModalOpen && isMobileViewport()) {
+          closeMobileDrawers();
+        }
       }
     });
     if (el("open-dashboard-btn")) {
       el("open-dashboard-btn").onclick = () => {
         setView("dashboard");
-        el("sidebar").classList.remove("open");
+        closeMobileSidebar();
         if (window.RecallLearning?.onViewActivated) window.RecallLearning.onViewActivated("dashboard");
       };
     }
@@ -1290,6 +1477,11 @@
     if (el("auth-tab-signup")) el("auth-tab-signup").onclick = () => setAuthMode("signup");
     if (el("settings-btn")) el("settings-btn").onclick = () => openSettingsModal();
     if (el("settings-close-btn")) el("settings-close-btn").onclick = () => { el("settings-overlay").hidden = true; };
+    if (el("settings-overlay")) {
+      el("settings-overlay").addEventListener("click", (e) => {
+        if (e.target === el("settings-overlay")) el("settings-overlay").hidden = true;
+      });
+    }
 
     if (el("settings-create-token-btn")) {
       el("settings-create-token-btn").onclick = async () => {
@@ -1332,6 +1524,7 @@
       }
       csrfToken = null;
       currentUser = null;
+      isAuthenticated = false;
       if (db.setUserScope) db.setUserScope(null);
       prefs = loadPrefs(null);
       populateLanguages();
@@ -1371,6 +1564,7 @@
         }
         csrfToken = data.csrf_token || null;
         currentUser = data.user || null;
+        isAuthenticated = true;
         resetSessionState();
         if (currentUser?.id && db.setUserScope) {
           db.setUserScope(currentUser.id);
@@ -1423,7 +1617,7 @@
       if (!e.target.closest(".search-wrap")) hideSearchResults();
     });
     window.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); el("search-input").focus(); } });
-    window.addEventListener("focus", () => syncBook(true));
+    window.addEventListener("focus", () => { if (isAuthenticated) syncBook(true); });
 
     el("upload-pdf-btn").onclick = () => el("pdf-input").click();
     el("pdf-input").onchange = (e) => handlePdfUpload(e.target.files[0]);
@@ -1746,6 +1940,7 @@
       prefs.language = e.target.value;
       savePrefs();
       populateVoices(true);
+      syncTtsAvailability();
       await hydrateAiCacheForChapter(activeChapterFull());
       renderReader();
     };
@@ -1848,6 +2043,46 @@
       }
     }
 
+    function ttsChunkCacheKey(chunkText, speaker, paceVal) {
+      return `tts::${ttsLanguage}::${speaker}::${paceVal}::${prefs.dictId || ""}::mp3::${chunkText.length}::${textDigest(chunkText)}`;
+    }
+
+    async function fetchOrCacheTtsChunk(chunkText, speaker, paceVal) {
+      const localKey = ttsChunkCacheKey(chunkText, speaker, paceVal);
+      const localHit = await db.getAiCache(localKey);
+      if (localHit?.blob) {
+        return { blob: localHit.blob, speaker: localHit.speaker, pace: localHit.pace, cached: true, fromLocal: true };
+      }
+      if (ttsPrefetchInFlight.has(localKey)) {
+        return ttsPrefetchInFlight.get(localKey);
+      }
+      const promise = (async () => {
+        const data = await apiPost("/api/ai/tts", {
+          text: chunkText,
+          language: ttsLanguage,
+          speaker,
+          pace: paceVal,
+          dict_id: prefs.dictId || "",
+          codec: "mp3"
+        });
+        const blob = db.base64ToBlob(data.audio_base64, data.mime_type || "audio/mpeg");
+        await db.saveAiCache({ key: localKey, kind: "tts", blob, speaker: data.speaker, pace: data.pace, createdAt: new Date().toISOString() });
+        return { blob, speaker: data.speaker, pace: data.pace, cached: Boolean(data.cached), fromLocal: false };
+      })().finally(() => {
+        ttsPrefetchInFlight.delete(localKey);
+      });
+      ttsPrefetchInFlight.set(localKey, promise);
+      return promise;
+    }
+
+    function prefetchTtsChunk(index) {
+      if (!ttsActive || index < 0 || index >= ttsChunks.length) return;
+      const chunkText = ttsChunks[index];
+      const speaker = el("voice-select")?.value || prefs.speaker;
+      const paceVal = Number(prefs.pace || 1.0);
+      fetchOrCacheTtsChunk(chunkText, speaker, paceVal).catch(() => {});
+    }
+
     async function playTtsChunk(index) {
       if (!ttsChunks.length || index < 0 || index >= ttsChunks.length) return;
       ttsChunkIndex = index;
@@ -1859,7 +2094,6 @@
       const chunkText = ttsChunks[ttsChunkIndex];
       const speaker = el("voice-select")?.value || prefs.speaker;
       const paceVal = Number(prefs.pace || 1.0);
-      const localKey = `tts::${ttsLanguage}::${speaker}::${paceVal}::${prefs.dictId || ""}::${chunkText.length}::${textDigest(chunkText)}`;
       el("audio-label").textContent = `Synthesizing chunk ${ttsChunkIndex + 1}/${ttsChunks.length}...`;
       try {
         const audio = el("tts-audio");
@@ -1868,27 +2102,13 @@
           URL.revokeObjectURL(activeTtsBlobUrl);
           activeTtsBlobUrl = null;
         }
-        const localHit = await db.getAiCache(localKey);
-        if (localHit?.blob) {
-          if (!ttsActive) return;
-          activeTtsBlobUrl = URL.createObjectURL(localHit.blob);
-          audio.src = activeTtsBlobUrl;
-          await tryPlayAudio(audio, `Bulbul TTS (offline) · ${localHit.speaker} · ${localHit.pace}x`);
-          return;
-        }
-        const data = await apiPost("/api/ai/tts", {
-          text: chunkText,
-          language: ttsLanguage,
-          speaker,
-          pace: paceVal,
-          dict_id: prefs.dictId || ""
-        });
+        const entry = await fetchOrCacheTtsChunk(chunkText, speaker, paceVal);
         if (!ttsActive) return;
-        const blob = db.base64ToBlob(data.audio_base64, data.mime_type || "audio/wav");
-        await db.saveAiCache({ key: localKey, kind: "tts", blob, speaker: data.speaker, pace: data.pace, createdAt: new Date().toISOString() });
-        activeTtsBlobUrl = URL.createObjectURL(blob);
+        activeTtsBlobUrl = URL.createObjectURL(entry.blob);
         audio.src = activeTtsBlobUrl;
-        await tryPlayAudio(audio, `Bulbul TTS${data.cached ? " (cached)" : ""} · ${data.speaker} · ${data.pace}x`);
+        const badge = entry.fromLocal ? " (offline)" : entry.cached ? " (cached)" : "";
+        await tryPlayAudio(audio, `Bulbul TTS${badge} · ${entry.speaker} · ${entry.pace}x`);
+        prefetchTtsChunk(ttsChunkIndex + 1);
       } catch (err) {
         ttsActive = false;
         showToast(err.message, "error");
@@ -2006,11 +2226,27 @@
       finally { btn.disabled = false; btn.textContent = "Translate as PR"; }
     };
 
+    const explainFastToggle = el("explain-fast-toggle");
+    const explainModelBadge = el("explain-model-badge");
+    const syncExplainFastUi = () => {
+      if (explainFastToggle) explainFastToggle.checked = Boolean(prefs.explainFast);
+      if (explainModelBadge) explainModelBadge.textContent = prefs.explainFast ? "glm5.3-flash" : (prefs.model || "sarvam-105b");
+    };
+    syncExplainFastUi();
+    if (explainFastToggle) {
+      explainFastToggle.onchange = () => {
+        prefs.explainFast = Boolean(explainFastToggle.checked);
+        savePrefs();
+        syncExplainFastUi();
+      };
+    }
+
     el("explain-btn").onclick = async () => {
       const ch = activeChapterFull(); if (!ch) return;
       const btn = el("explain-btn"); btn.disabled = true; btn.textContent = "Explaining...";
+      const chosenModel = prefs.explainFast ? "glm5.3-flash" : prefs.model;
       try {
-        const data = await apiPost("/api/ai/explain", { chapter_id: ch.id, language: prefs.language, focus: el("explain-focus-input").value.trim(), model: prefs.model });
+        const data = await apiPost("/api/ai/explain", { chapter_id: ch.id, language: prefs.language, focus: el("explain-focus-input").value.trim(), model: chosenModel });
         const key = explanationKey(ch);
         const entry = { key, kind: "explanation", text: data.explanation, languageLabel: data.language_label, cached: Boolean(data.cached), createdAt: new Date().toISOString() };
         aiViewCache.set(key, entry);
@@ -2032,7 +2268,7 @@
     };
 
     document.querySelectorAll(".chip").forEach((chip) => { chip.onclick = () => { el("pr-instruction-input").value = chip.dataset.preset; }; });
-    document.querySelectorAll(".tab").forEach((tab) => { tab.onclick = () => switchTab(tab.dataset.tab); });
+    document.querySelectorAll(".tab").forEach((tab) => { tab.onclick = () => switchTab(tab.dataset.tab, { openPanel: false }); });
 
     el("record-voice-btn").onclick = toggleRecording;
     el("upload-audio-btn").onclick = () => el("audio-input").click();
@@ -2194,7 +2430,7 @@
 
     el("timer-reset-btn").onclick = () => { clearInterval(timerInterval); timerInterval = null; timerRemaining = TIMER_PRESETS[timerMode]; renderTimer(); };
 
-    window.addEventListener("online", () => { checkHealth(); if (syncQueue) syncQueue.flush(); syncBook(true); });
+    window.addEventListener("online", () => { if (!isAuthenticated) return; checkHealth(); if (syncQueue) syncQueue.flush(); syncBook(true); });
     window.addEventListener("offline", checkHealth);
 
     if (window.RecallExtensions) {
@@ -2231,13 +2467,13 @@
           savePrefs();
           await loadChapter(chapterId);
           setView(targetView);
-          el("sidebar").classList.remove("open");
+          closeMobileSidebar();
           renderAll();
         },
         openProposal: async (prId) => {
           activePrId = prId;
           setView("pr");
-          el("sidebar").classList.remove("open");
+          closeMobileSidebar();
           await renderPrView();
         },
         onApiError: handleApiCodeError,
@@ -2299,14 +2535,14 @@
               if (stats) stats.textContent = `Words: ${(full.content.match(/\S+/g) || []).length} · Characters: ${full.content.length}`;
             }
           }
-          el("sidebar").classList.remove("open");
+          closeMobileSidebar();
           renderAll();
           if (window.RecallLearning?.onChapterChanged) window.RecallLearning.onChapterChanged(chapterId);
         },
         openProposal: async (prId) => {
           activePrId = prId;
           setView("pr");
-          el("sidebar").classList.remove("open");
+          closeMobileSidebar();
           await renderPrView();
         },
         setView,
@@ -2316,7 +2552,17 @@
         renderAll,
         showToast,
         confirmDialog,
-        escapeHtml
+        escapeHtml,
+        isMobileViewport,
+        collapseRightPanel: () => {
+          if (!prefs.rightCollapsed) {
+            prefs.rightCollapsed = true;
+            savePrefs();
+            applyPanelLayout();
+          }
+        },
+        syncMobileBackdrop,
+        closeMobileDrawers
       });
     }
 
@@ -2336,7 +2582,7 @@
           savePrefs();
           await loadChapter(chapterId);
           setView(targetView);
-          el("sidebar").classList.remove("open");
+          closeMobileSidebar();
           renderAll();
           if (window.RecallLearning?.onViewActivated) await window.RecallLearning.onViewActivated(targetView);
         },

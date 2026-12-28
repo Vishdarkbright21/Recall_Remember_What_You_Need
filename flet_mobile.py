@@ -14,7 +14,7 @@ import flet as ft
 import flet_audio as fta
 import flet_audio_recorder as ftar
 
-MAX_MOBILE_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_MOBILE_UPLOAD_BYTES = 15 * 1024 * 1024
 TTS_CACHE_MAX_BYTES = 60 * 1024 * 1024
 
 
@@ -49,14 +49,54 @@ def build_speaker_audio_context() -> fta.AudioContext:
     )
 
 
-def prepare_tts_source(wav_bytes: bytes, web_mode: bool) -> Tuple[Union[str, bytes], Optional[str]]:
+def _audio_ext_for_mime(mime_type: str = "", data: bytes = b"") -> str:
+    low = (mime_type or "").lower()
+    if "mpeg" in low or "mp3" in low:
+        return ".mp3"
+    if "opus" in low:
+        return ".opus"
+    if "aac" in low or "mp4" in low:
+        return ".m4a"
+    if "flac" in low:
+        return ".flac"
+    if "wav" in low:
+        return ".wav"
+    if data.startswith(b"RIFF"):
+        return ".wav"
+    if data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+        return ".mp3"
+    if data.startswith(b"fLaC"):
+        return ".flac"
+    if data.startswith(b"OggS"):
+        return ".opus"
+    return ".wav"
+
+
+def _mime_for_audio(ext: str = ".wav") -> str:
+    return {
+        ".mp3": "audio/mpeg",
+        ".opus": "audio/opus",
+        ".m4a": "audio/aac",
+        ".aac": "audio/aac",
+        ".flac": "audio/flac",
+        ".wav": "audio/wav",
+    }.get(ext.lower(), "audio/wav")
+
+
+def prepare_tts_source(
+    audio_bytes: bytes,
+    web_mode: bool,
+    mime_type: str = "",
+) -> Tuple[Union[str, bytes], Optional[str]]:
+    ext = _audio_ext_for_mime(mime_type, audio_bytes)
+    mime = _mime_for_audio(ext)
     if web_mode:
-        b64 = base64.b64encode(wav_bytes).decode("ascii")
-        return f"data:audio/wav;base64,{b64}", None
-    fd, temp_path = tempfile.mkstemp(prefix="recall_tts_", suffix=".wav")
+        b64 = base64.b64encode(audio_bytes).decode("ascii")
+        return f"data:{mime};base64,{b64}", None
+    fd, temp_path = tempfile.mkstemp(prefix="recall_tts_", suffix=ext)
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(wav_bytes)
+            fh.write(audio_bytes)
     except Exception:
         cleanup_temp_file(temp_path)
         raise
@@ -86,24 +126,33 @@ def get_tts_cache_dir() -> str:
     return tempfile.gettempdir()
 
 
-def tts_cache_key(text: str, language: str = "en-IN", pace: float = 1.0, speaker: str = "") -> str:
+def tts_cache_key(
+    text: str,
+    language: str = "en-IN",
+    pace: float = 1.0,
+    speaker: str = "",
+    codec: str = "mp3",
+) -> str:
     norm_text = " ".join((text or "").strip().split())
     norm_pace = f"{clamp_playback_rate(pace):.2f}"
-    raw = f"bulbul:v4-flash|{language}|{speaker}|{norm_pace}|{norm_text}"
+    norm_codec = (codec or "mp3").strip().lower()
+    raw = f"bulbul:v4-flash|{language}|{speaker}|{norm_pace}|{norm_codec}|{norm_text}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 def get_cached_tts_path(cache_key: str) -> Optional[str]:
     if not cache_key:
         return None
-    path = os.path.join(get_tts_cache_dir(), f"{cache_key}.wav")
-    try:
-        if os.path.isfile(path) and os.path.getsize(path) > 0:
-            now = time.time()
-            os.utime(path, (now, now))
-            return path
-    except OSError:
-        pass
+    cache_dir = get_tts_cache_dir()
+    for ext in (".mp3", ".wav", ".opus", ".m4a", ".flac"):
+        path = os.path.join(cache_dir, f"{cache_key}{ext}")
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                now = time.time()
+                os.utime(path, (now, now))
+                return path
+        except OSError:
+            pass
     return None
 
 
@@ -121,22 +170,24 @@ def load_cached_tts(cache_key: str) -> Optional[bytes]:
 
 def save_cached_tts(
     cache_key: str,
-    wav_bytes: bytes,
+    audio_bytes: bytes,
     max_bytes: int = TTS_CACHE_MAX_BYTES,
+    mime_type: str = "",
 ) -> Optional[str]:
-    if not cache_key or not wav_bytes:
+    if not cache_key or not audio_bytes:
         return None
     cache_dir = get_tts_cache_dir()
-    dest = os.path.join(cache_dir, f"{cache_key}.wav")
+    ext = _audio_ext_for_mime(mime_type, audio_bytes)
+    dest = os.path.join(cache_dir, f"{cache_key}{ext}")
     tmp = f"{dest}.{uuid.uuid4().hex[:6]}.tmp"
     try:
         with open(tmp, "wb") as fh:
-            fh.write(wav_bytes)
+            fh.write(audio_bytes)
         os.replace(tmp, dest)
         entries = []
         total = 0
         for name in os.listdir(cache_dir):
-            if not name.endswith(".wav"):
+            if not name.endswith((".mp3", ".wav", ".opus", ".m4a", ".flac")):
                 continue
             full = os.path.join(cache_dir, name)
             try:

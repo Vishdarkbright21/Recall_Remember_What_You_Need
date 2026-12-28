@@ -1223,3 +1223,196 @@ def export_study_pack_markdown(
             lines.append("")
 
     return "\n".join(lines).strip() + "\n"
+
+
+_PAGE_HEADER_RE = re.compile(r"^#{1,3}\s+Page\s+(\d+)\b", re.IGNORECASE | re.MULTILINE)
+_INLINE_MATH_RE = re.compile(r"\\\((.+?)\\\)|\$(?!\s)((?:\\.|[^$\\\n])+?)(?<!\s)\$(?![\d$])")
+_DISPLAY_MATH_RE = re.compile(r"\$\$([\s\S]*?)\$\$|\\\[([\s\S]*?)\\\]")
+_EQUATION_LINE_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_'\s*/+-]{0,20}\s*=\s*[^=\n]{1,60}")
+_DEF_PREFIX_RE = re.compile(
+    r"^(?:[-*+]\s+)?(?:\*\*)?(Definition|Law|Theorem|Formula|Important|Note|Key Takeaway|Principle|Rule)(?:\*\*)?\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
+_BOLD_DEF_RE = re.compile(r"^(?:[-*+]\s+)?\*\*([^*]{2,48})\*\*\s*[:—–-]\s+(.{8,240})$")
+_OCR_CONFUSABLE_RE = re.compile(r"(?:\dO|O\d|\uFFFD|□)")
+_TRAILING_OP_RE = re.compile(r"(?:[=+\-*/]|\\(?:frac|sqrt|times|div))\s*$")
+
+
+def check_page_coverage(markdown: str, expected_pages: Optional[int] = None) -> Dict[str, Any]:
+    text = str(markdown or "")
+    found = sorted({int(m.group(1)) for m in _PAGE_HEADER_RE.finditer(text)})
+    exp: Optional[int] = int(expected_pages) if expected_pages and int(expected_pages) > 0 else None
+    if exp is None and len(found) >= 2:
+        exp = max(found)
+    missing: List[int] = []
+    if exp is not None:
+        if found:
+            missing = [p for p in range(1, exp + 1) if p not in found]
+        elif exp > 1:
+            missing = list(range(1, exp + 1))
+    has_gaps = bool(missing)
+    if has_gaps and exp is not None:
+        preview = ", ".join(f"Page {p}" for p in missing[:8])
+        suffix = f" (+{len(missing) - 8} more)" if len(missing) > 8 else ""
+        message = (
+            f"Page coverage: {len(found) or (1 if text.strip() and exp == 1 else 0)} / {exp} "
+            f"pages extracted — Missing: {preview}{suffix}."
+        )
+    else:
+        message = ""
+    return {
+        "expected_pages": exp,
+        "extracted_pages": found,
+        "extracted_count": len(found) if found else (1 if text.strip() else 0),
+        "missing_pages": missing,
+        "has_gaps": has_gaps,
+        "message": message,
+    }
+
+
+def check_formula_confidence(markdown: str) -> List[Dict[str, Any]]:
+    lines = str(markdown or "").replace("\r\n", "\n").split("\n")
+    flags: List[Dict[str, Any]] = []
+    current_page = "Page 1"
+    in_code = False
+
+    def add_flag(line_no: int, formula: str, reason: str, severity: str = "warning") -> None:
+        snippet = formula.strip()[:140]
+        if any(f["line"] == line_no and f["reason"] == reason for f in flags):
+            return
+        flags.append({
+            "line": line_no,
+            "page_ref": current_page,
+            "formula": snippet,
+            "reason": reason,
+            "severity": severity,
+        })
+
+    for idx, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not stripped:
+            continue
+        pm = _PAGE_HEADER_RE.match(stripped)
+        if pm:
+            current_page = f"Page {pm.group(1)}"
+            continue
+
+        if re.search(r"\[(?:illegible|\?)\]", stripped, re.IGNORECASE):
+            add_flag(idx, stripped, "Contains [illegible] or [?] marker — verify against source.", "error")
+
+        unescaped_dollars = len(re.findall(r"(?<!\\)\$", stripped))
+        if unescaped_dollars % 2 == 1 and stripped != "$$":
+            add_flag(idx, stripped, "Unbalanced '$' math delimiter.", "warning")
+
+        if stripped.count(r"\(") != stripped.count(r"\)") or stripped.count(r"\[") != stripped.count(r"\]"):
+            add_flag(idx, stripped, "Unbalanced LaTeX bracket delimiter.", "warning")
+
+        math_spans = [m.group(1) or m.group(2) for m in _INLINE_MATH_RE.finditer(stripped)]
+        if not math_spans and ("=" in stripped) and not stripped.startswith("|") and not stripped.startswith("#"):
+            if _EQUATION_LINE_RE.search(stripped):
+                math_spans = [stripped]
+
+        for span in math_spans:
+            if span.count("{") != span.count("}"):
+                add_flag(idx, span, "Unbalanced curly braces inside formula.", "warning")
+            if span.count("(") != span.count(")"):
+                add_flag(idx, span, "Unbalanced parentheses inside formula.", "warning")
+            if _OCR_CONFUSABLE_RE.search(span):
+                add_flag(idx, span, "Possible OCR confusable character (e.g. 'O' next to digit or replacement symbol).", "warning")
+            cleaned = re.sub(r"[`*_]+$", "", span).strip()
+            if _TRAILING_OP_RE.search(cleaned):
+                add_flag(idx, span, "Formula appears incomplete (trailing operator).", "warning")
+
+    return flags[:30]
+
+
+def extract_key_points_and_formulas(markdown: str) -> Dict[str, Any]:
+    text = str(markdown or "").replace("\r\n", "\n")
+    formulas: List[str] = []
+    definitions: List[str] = []
+    seen_f = set()
+    seen_d = set()
+    in_code = False
+
+    for raw in text.split("\n"):
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not stripped or stripped.startswith("## Key Points & Formulas"):
+            continue
+        if stripped.startswith("_Extracted via "):
+            continue
+
+        for m in _INLINE_MATH_RE.finditer(stripped):
+            expr = (m.group(1) or m.group(2) or "").strip()
+            if expr and len(expr) <= 120 and expr.lower() not in seen_f:
+                seen_f.add(expr.lower())
+                formulas.append(f"${expr}$")
+
+        for bm in re.finditer(r"\*\*([^*\n]{3,80})\*\*", stripped):
+            cand = bm.group(1).strip()
+            if "=" in cand and cand.lower() not in seen_f:
+                seen_f.add(cand.lower())
+                formulas.append(cand)
+
+        dm = _DEF_PREFIX_RE.match(stripped)
+        if dm:
+            entry = f"**{dm.group(1).strip()}:** {dm.group(2).strip()[:220]}"
+            if entry.lower() not in seen_d:
+                seen_d.add(entry.lower())
+                definitions.append(entry)
+            continue
+
+        bm_def = _BOLD_DEF_RE.match(stripped)
+        if bm_def and "=" not in bm_def.group(1):
+            entry = f"**{bm_def.group(1).strip()}:** {bm_def.group(2).strip()[:220]}"
+            if entry.lower() not in seen_d:
+                seen_d.add(entry.lower())
+                definitions.append(entry)
+
+    for m in _DISPLAY_MATH_RE.finditer(text):
+        expr = (m.group(1) or m.group(2) or "").strip().replace("\n", " ")
+        if expr and len(expr) <= 160 and expr.lower() not in seen_f:
+            seen_f.add(expr.lower())
+            formulas.append(f"$${expr}$$")
+
+    val_warnings = [w.get("message", "") for w in validate_document_text(text).get("warnings", []) if w.get("message")]
+    formula_flags = check_formula_confidence(text)
+    if formula_flags:
+        val_warnings.append(f"{len(formula_flags)} formula line(s) flagged for review — check against the source file before merging.")
+
+    return {
+        "formulas": formulas[:12],
+        "definitions": definitions[:10],
+        "warnings": val_warnings[:8],
+    }
+
+
+def append_key_points_section(markdown: str) -> str:
+    text = str(markdown or "").strip()
+    if not text or re.search(r"^##\s+Key Points\s*&\s*Formulas\b", text, re.IGNORECASE | re.MULTILINE):
+        return text
+    summary = extract_key_points_and_formulas(text)
+    if not summary["formulas"] and not summary["definitions"] and not summary["warnings"]:
+        return text
+    block = ["## Key Points & Formulas", ""]
+    if summary["formulas"]:
+        block.append("### Formulas")
+        for f in summary["formulas"]:
+            block.append(f"- {f}")
+        block.append("")
+    if summary["definitions"]:
+        block.append("### Definitions & Takeaways")
+        for d in summary["definitions"]:
+            block.append(f"- {d}")
+        block.append("")
+    if summary["warnings"]:
+        block.append("### Review Warnings")
+        for w in summary["warnings"]:
+            block.append(f"- {w}")
+        block.append("")
+    return f"{text}\n\n" + "\n".join(block).strip()

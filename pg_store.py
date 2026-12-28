@@ -2744,10 +2744,18 @@ class PostgresRecallStore:
 
                 if kept_ids:
                     cur.execute(
+                        "UPDATE flashcards SET topic_id = NULL WHERE user_id = %s AND chapter_id = %s AND topic_id IS NOT NULL AND NOT (topic_id = ANY(%s))",
+                        (user_id, chapter_id, kept_ids),
+                    )
+                    cur.execute(
                         "DELETE FROM topics WHERE user_id = %s AND chapter_id = %s AND NOT (id = ANY(%s))",
                         (user_id, chapter_id, kept_ids),
                     )
                 else:
+                    cur.execute(
+                        "UPDATE flashcards SET topic_id = NULL WHERE user_id = %s AND chapter_id = %s AND topic_id IS NOT NULL",
+                        (user_id, chapter_id),
+                    )
                     cur.execute("DELETE FROM topics WHERE user_id = %s AND chapter_id = %s", (user_id, chapter_id))
             conn.commit()
         return self.list_topics(user_id, chapter_id=chapter_id)
@@ -2862,6 +2870,7 @@ class PostgresRecallStore:
     def delete_topic(self, user_id: str, topic_id: str) -> None:
         with self.pool.connection() as conn:
             with conn.cursor() as cur:
+                cur.execute("UPDATE flashcards SET topic_id = NULL WHERE user_id = %s AND topic_id = %s", (user_id, topic_id))
                 cur.execute("DELETE FROM topics WHERE user_id = %s AND id = %s", (user_id, topic_id))
                 if cur.rowcount == 0:
                     raise NotFoundError(f"Topic not found: {topic_id}")
