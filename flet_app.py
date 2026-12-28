@@ -2527,7 +2527,7 @@ class RecallFletApp:
         return ft.Container(
             expand=True,
             bgcolor=self.p.bg,
-            content=ft.Column([header, ft.ListView(expand=True, padding=16, spacing=10, controls=[title_f, ft.Row([stats_text, ft.TextButton("Remove placeholder", on_click=clear_placeholder) if has_placeholder else ft.Container()], alignment=ft.MainAxisAlignment.SPACE_BETWEEN), body_f])], spacing=0, expand=True),
+            content=ft.Column([header, ft.ListView(expand=True, padding=16, spacing=10, controls=[title_f, ft.Row([stats_text, *([ft.TextButton("Remove placeholder", on_click=clear_placeholder)] if has_placeholder else [])], alignment=ft.MainAxisAlignment.SPACE_BETWEEN), body_f])], spacing=0, expand=True),
         )
 
     def _build_reader_view(self) -> ft.Control:
@@ -3352,7 +3352,7 @@ class RecallFletApp:
                     content=ft.Column([
                         ft.Row([
                             ft.Text("You" if is_user else "Recall Tutor", size=10, weight=ft.FontWeight.W_600, color=self.p.muted, expand=True),
-                            ft.IconButton(icon=ft.Icons.VOLUME_UP_OUTLINED, icon_size=15, tooltip="Speak reply", on_click=lambda _, _t=m["content"]: self.play_tts_text(_strip_markdown_for_tts(_t), self.tutor_lang)) if not is_user else ft.Container(),
+                            *([ft.IconButton(icon=ft.Icons.VOLUME_UP_OUTLINED, icon_size=15, tooltip="Speak reply", on_click=lambda _, _t=m["content"]: self.play_tts_text(_strip_markdown_for_tts(_t), self.tutor_lang))] if not is_user else []),
                         ]),
                         ft.Text(m["content"], size=13, color=self.p.ink, selectable=True) if is_user else ft.Markdown(m["content"], selectable=True, soft_line_break=True, md_style_sheet=self._markdown_style_sheet()),
                     ], spacing=2),
@@ -3364,7 +3364,7 @@ class RecallFletApp:
         return ft.Column(
             [
                 ft.Container(padding=ft.Padding.only(left=16, right=16, top=12, bottom=6), content=ft.Column([
-                    ft.Row([ft.Text("Voice & Recall", font_family=FONT_SERIF, size=22, weight=ft.FontWeight.BOLD, color=self.p.ink), ft.TextButton("Clear", on_click=lambda _: (setattr(self, "tutor_messages", []), self.render())) if self.tutor_messages else ft.Container()], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    ft.Row([ft.Text("Voice & Recall", font_family=FONT_SERIF, size=22, weight=ft.FontWeight.BOLD, color=self.p.ink), *([ft.TextButton("Clear", on_click=lambda _: (setattr(self, "tutor_messages", []), self.render()))] if self.tutor_messages else [])], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     mode_row,
                     ft.Row([ch_dd, lang_dd], spacing=8),
                     model_dd,
@@ -3391,7 +3391,7 @@ class RecallFletApp:
     # Tab 4: More (Theme, Notes + Dictate/Prism, Math, Glossary, Cache, BYOK, MCP, Export/Delete)
     # ------------------------------------------------------------------
     def _build_more_tab(self) -> ft.Control:
-        note_field = self._tf(hint_text="Add a study note...", expand=True, bgcolor=self.p.bg)
+        note_field = self._tf(hint_text="Add a study note...", max_lines=1, expand=True, bgcolor=self.p.bg)
         tag_dd = ft.Dropdown(value="Note", width=98, dense=True, options=[ft.dropdown.Option("Note"), ft.dropdown.Option("Goal"), ft.dropdown.Option("Mistake")])
 
         def save_note(_: Any = None, auto_tag: bool = False) -> None:
@@ -3417,7 +3417,14 @@ class RecallFletApp:
 
         note_field.on_submit = lambda _: save_note()
 
-        key_field = self._tf(label="Personal Sarvam API Key", password=True)
+        key_field = self._tf(
+            label="Personal Sarvam API Key",
+            hint_text="sk_...",
+            password=True,
+            can_reveal_password=True,
+            max_lines=1,
+            expand=True,
+        )
 
         def save_key(_: Any) -> None:
             val = (key_field.value or "").strip()
@@ -3425,7 +3432,7 @@ class RecallFletApp:
                 return
             self._run_bg("save_key", lambda: (self.client.save_api_key(val), self.refresh_settings()), toast_ok="Personal API key saved")
 
-        token_label_f = self._tf(label="New MCP token label", hint_text="e.g. Android Flet", expand=True)
+        token_label_f = self._tf(label="New MCP token label", hint_text="e.g. Android Flet", max_lines=1, expand=True)
 
         def create_mcp_token(_: Any) -> None:
             lbl = token_label_f.value or "Flet Android Token"
@@ -3437,10 +3444,16 @@ class RecallFletApp:
 
             self._run_bg("add_token", _do, toast_ok="MCP token created!")
 
-        gloss_term_f = self._tf(hint_text="term=spoken", expand=True)
-        gloss_lang_dd = ft.Dropdown(value="hi-IN", width=105, dense=True, options=[ft.dropdown.Option(code, code) for code, _ in SUPPORTED_LANGUAGES[:8]])
+        gloss_term_f = self._tf(label="Term = Spoken", hint_text="e.g. API=A P I", max_lines=1, expand=True)
+        gloss_lang_dd = ft.Dropdown(
+            label="Language",
+            value="hi-IN",
+            dense=True,
+            expand=True,
+            options=[ft.dropdown.Option(code, f"{code}") for code, _ in SUPPORTED_LANGUAGES[:12]],
+        )
 
-        def add_glossary(_: Any) -> None:
+        def add_glossary(_: Any = None) -> None:
             raw = (gloss_term_f.value or "").strip()
             if "=" not in raw:
                 self.toast("Use format: API=A P I", is_error=True)
@@ -3448,6 +3461,8 @@ class RecallFletApp:
             term, spoken = raw.split("=", 1)
             lang = gloss_lang_dd.value or "hi-IN"
             self._run_bg("add_gloss", lambda: (self.client.create_pronunciation(lang, {term.strip(): spoken.strip()}), self.refresh_settings()), toast_ok="Glossary added")
+
+        gloss_term_f.on_submit = add_glossary
 
         def del_glossary(dict_id: str) -> None:
             prev = list(self.pronunciations)
@@ -3570,12 +3585,53 @@ class RecallFletApp:
         gloss_rows = []
         for d in self.pronunciations[:6]:
             did = str(d.get("dict_id") or d.get("id") or "")
-            gloss_rows.append(ft.Row([ft.Text(did, font_family=FONT_MONO, size=10, color=self.p.muted, expand=True), ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=15, tooltip="Delete glossary", on_click=lambda _, _id=did: del_glossary(_id))]))
+            gloss_rows.append(
+                ft.Row(
+                    [
+                        ft.Text(did, font_family=FONT_MONO, size=10, color=self.p.muted, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=16, tooltip="Delete glossary", on_click=lambda _, _id=did: del_glossary(_id)),
+                    ],
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                )
+            )
 
         token_rows = [
-            ft.Row([ft.Text(f"{t.get('label') or 'Token'} ({t.get('prefix') or 'rcl_...'})", size=11, color=self.p.ink, expand=True), ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=15, tooltip="Revoke", on_click=lambda _, _id=str(t.get("id")): revoke_token_opt(_id))])
+            ft.Row(
+                [
+                    ft.Text(f"{t.get('label') or 'Token'} ({t.get('prefix') or 'rcl_...'})", size=11, color=self.p.ink, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=16, tooltip="Revoke", on_click=lambda _, _id=str(t.get("id")): revoke_token_opt(_id)),
+                ],
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            )
             for t in self.tokens[:6]
         ]
+
+        key_actions: List[ft.Control] = [
+            busy_filled_button("Save Key", "Saving…", self.is_busy("save_key"), save_key, self.p, self._on_primary()),
+            busy_outlined_button("Test Key", "Verifying…", self.is_busy("test_key"), lambda _: self._run_bg("test_key", self.client.test_api_key, toast_ok="Sarvam API key verified OK!"), self.p),
+        ]
+        if key_src == "personal":
+            key_actions.append(
+                ft.TextButton("Delete", disabled=self.is_busy("del_key"), on_click=lambda _: self._run_bg("del_key", lambda: (self.client.delete_api_key(), self.refresh_settings()), toast_ok="Personal key removed"))
+            )
+
+        mcp_card_controls: List[ft.Control] = [
+            ft.Text(f"MCP Tokens ({len(self.tokens)} active · {self.health_info.get('remote_mcp_tools', 16)} tools)", size=14, weight=ft.FontWeight.W_600, color=self.p.ink),
+            ft.Row([token_label_f, busy_ring(self.p.accent, size=18) if self.is_busy("add_token") else ft.IconButton(icon=ft.Icons.ADD_CIRCLE, icon_color=self.p.accent, on_click=create_mcp_token)], spacing=4),
+        ]
+        if self.new_token_plaintext:
+            mcp_card_controls.append(ft.Text(f"New token: {self.new_token_plaintext}", font_family=FONT_MONO, size=10, color=self.p.accent, selectable=True))
+        mcp_card_controls.extend(token_rows)
+
+        acct_card_controls: List[ft.Control] = [
+            ft.Text("Account Data", size=14, weight=ft.FontWeight.W_600, color=self.p.ink),
+            ft.Row([
+                busy_outlined_button("Export JSON", "Exporting…", self.is_busy("export_acct"), export_account, self.p, icon=ft.Icons.DOWNLOAD_OUTLINED),
+                ft.TextButton("Delete Account", icon=ft.Icons.DELETE_FOREVER, style=ft.ButtonStyle(color=self.p.danger), on_click=confirm_delete_account),
+            ], spacing=6, tight=True),
+        ]
+        if self.export_json_preview:
+            acct_card_controls.append(ft.Text(self.export_json_preview, font_family=FONT_MONO, size=10, color=self.p.muted, selectable=True))
 
         return ft.ListView(
             expand=True,
@@ -3583,55 +3639,49 @@ class RecallFletApp:
             spacing=12,
             controls=[
                 ft.Text("More & Settings", font_family=FONT_SERIF, size=22, weight=ft.FontWeight.BOLD, color=self.p.ink),
-                self._card(ft.Column([ft.Text("Appearance", size=14, weight=ft.FontWeight.W_600, color=self.p.ink), ft.Row([ft.FilledButton(t.capitalize(), bgcolor=self.p.accent if self.theme_name == t else self.p.sidebar, color=self._on_primary() if self.theme_name == t else self.p.ink, on_click=lambda _, name=t: self.set_theme(name)) for t in THEME_ORDER], spacing=8)], spacing=8)),
+                self._card(ft.Column([ft.Text("Appearance", size=14, weight=ft.FontWeight.W_600, color=self.p.ink), ft.Row([ft.FilledButton(t.capitalize(), bgcolor=self.p.accent if self.theme_name == t else self.p.sidebar, color=self._on_primary() if self.theme_name == t else self.p.ink, expand=True, on_click=lambda _, name=t: self.set_theme(name)) for t in THEME_ORDER], spacing=8)], spacing=8, tight=True)),
                 self._card(ft.Column([
                     ft.Row([
                         ft.Text(f"Notes Log ({len(self.notes)})", size=14, weight=ft.FontWeight.W_600, color=self.p.ink, expand=True),
                         ft.IconButton(icon=ft.Icons.STOP_CIRCLE if self.recording_target == "dictate" else ft.Icons.MIC, icon_color=self.p.danger if self.recording_target == "dictate" else self.p.accent, tooltip="Dictate note (dictate-v1)", on_click=lambda _: self.toggle_mic_recording("dictate")),
                         ft.IconButton(icon=ft.Icons.UPLOAD_FILE, icon_size=18, tooltip="Dictate from audio file", on_click=lambda _: self.pick_and_transcribe_audio("dictate")),
                     ]),
+                    ft.Row([note_field]),
                     ft.Row([
-                        note_field,
                         tag_dd,
-                        busy_ring(self.p.accent, size=18) if self.is_busy("save_note") else ft.IconButton(icon=ft.Icons.AUTO_AWESOME, tooltip="Save with Prism auto-tag", icon_color=self.p.amber, on_click=lambda _: save_note(auto_tag=True)),
-                        ft.IconButton(icon=ft.Icons.ADD_CIRCLE, tooltip="Save note", icon_color=self.p.accent, disabled=self.is_busy("save_note"), on_click=lambda _: save_note(auto_tag=False)),
-                    ], spacing=2),
+                        ft.Row([
+                            busy_ring(self.p.accent, size=18) if self.is_busy("save_note") else ft.IconButton(icon=ft.Icons.AUTO_AWESOME, tooltip="Save with Prism auto-tag", icon_color=self.p.amber, on_click=lambda _: save_note(auto_tag=True)),
+                            busy_filled_button("Save", "Saving…", self.is_busy("save_note"), lambda _: save_note(auto_tag=False), self.p, self._on_primary()),
+                        ], spacing=4, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                     *note_rows,
-                ], spacing=8)),
+                ], spacing=8, tight=True)),
                 build_math_verifier_card(self),
-                self._card(ft.Column([ft.Text(f"Pronunciation Glossary ({len(self.pronunciations)})", size=14, weight=ft.FontWeight.W_600, color=self.p.ink), ft.Row([gloss_term_f, gloss_lang_dd, busy_ring(self.p.accent, size=18) if self.is_busy("add_gloss") else ft.IconButton(icon=ft.Icons.ADD_CIRCLE, icon_color=self.p.accent, on_click=add_glossary)], spacing=4), *gloss_rows], spacing=6)),
+                self._card(ft.Column([
+                    ft.Text(f"Pronunciation Glossary ({len(self.pronunciations)})", size=14, weight=ft.FontWeight.W_600, color=self.p.ink),
+                    ft.Row([gloss_term_f]),
+                    ft.Row([
+                        gloss_lang_dd,
+                        busy_filled_button("Add", "Adding…", self.is_busy("add_gloss"), add_glossary, self.p, self._on_primary(), icon=ft.Icons.ADD),
+                    ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                    *gloss_rows,
+                ], spacing=8, tight=True)),
                 self._card(ft.Column([
                     ft.Text("Cache & Search Index", size=14, weight=ft.FontWeight.W_600, color=self.p.ink),
-                    ft.Text(f"Cache: {json.dumps(self.cache_info) if self.cache_info else '—'}", font_family=FONT_MONO, size=10, color=self.p.muted),
+                    ft.Text(f"Cache: {json.dumps(self.cache_info) if self.cache_info else '—'}", font_family=FONT_MONO, size=10, color=self.p.muted, max_lines=4, overflow=ft.TextOverflow.ELLIPSIS),
                     ft.Row([
                         busy_outlined_button("Clear AI Cache", "Clearing…", self.is_busy("clear_cache"), lambda _: self._run_bg("clear_cache", lambda: (self.client.clear_cache(), self.refresh_settings()), toast_ok="AI cache cleared"), self.p),
                         busy_outlined_button("Rebuild Search", "Rebuilding…", self.is_busy("rebuild_search"), lambda _: self._run_bg("rebuild_search", self.client.rebuild_search, toast_ok="Search index refreshed"), self.p),
-                    ], spacing=6, wrap=True),
-                ], spacing=6)),
+                    ], spacing=6, tight=True),
+                ], spacing=6, tight=True)),
                 self._card(ft.Column([
                     ft.Text("Sarvam BYOK Key", size=14, weight=ft.FontWeight.W_600, color=self.p.ink),
                     ft.Text(f"Active key: {key_label} ({key_src})", size=12, color=self.p.muted),
-                    key_field,
-                    ft.Row([
-                        busy_filled_button("Save Key", "Saving…", self.is_busy("save_key"), save_key, self.p, self._on_primary()),
-                        busy_outlined_button("Test Key", "Verifying…", self.is_busy("test_key"), lambda _: self._run_bg("test_key", self.client.test_api_key, toast_ok="Sarvam API key verified OK!"), self.p),
-                        ft.TextButton("Delete", disabled=self.is_busy("del_key"), on_click=lambda _: self._run_bg("del_key", lambda: (self.client.delete_api_key(), self.refresh_settings()), toast_ok="Personal key removed")) if key_src == "personal" else ft.Container(),
-                    ], spacing=6, wrap=True),
-                ], spacing=8)),
-                self._card(ft.Column([
-                    ft.Text(f"MCP Tokens ({len(self.tokens)} active · {self.health_info.get('remote_mcp_tools', 16)} tools)", size=14, weight=ft.FontWeight.W_600, color=self.p.ink),
-                    ft.Row([token_label_f, busy_ring(self.p.accent, size=18) if self.is_busy("add_token") else ft.IconButton(icon=ft.Icons.ADD_CIRCLE, icon_color=self.p.accent, on_click=create_mcp_token)], spacing=4),
-                    ft.Text(f"New token: {self.new_token_plaintext}", font_family=FONT_MONO, size=10, color=self.p.accent, selectable=True) if self.new_token_plaintext else ft.Container(),
-                    *token_rows,
-                ], spacing=6)),
-                self._card(ft.Column([
-                    ft.Text("Account Data", size=14, weight=ft.FontWeight.W_600, color=self.p.ink),
-                    ft.Row([
-                        busy_outlined_button("Export JSON", "Exporting…", self.is_busy("export_acct"), export_account, self.p, icon=ft.Icons.DOWNLOAD_OUTLINED),
-                        ft.OutlinedButton("Delete Account", icon=ft.Icons.DELETE_FOREVER, on_click=confirm_delete_account),
-                    ], spacing=6, wrap=True),
-                    ft.Text(self.export_json_preview, font_family=FONT_MONO, size=10, color=self.p.muted, selectable=True) if self.export_json_preview else ft.Container(),
-                ], spacing=6)),
+                    ft.Row([key_field]),
+                    ft.Row(key_actions, spacing=8, tight=True),
+                ], spacing=8, tight=True)),
+                self._card(ft.Column(mcp_card_controls, spacing=6, tight=True)),
+                self._card(ft.Column(acct_card_controls, spacing=6, tight=True)),
                 busy_outlined_button("Sign Out", "Signing out…", self.is_busy("sign_out"), lambda _: self._run_bg("sign_out", lambda: (self.client.logout(), self._reset_session_state())), self.p, icon=ft.Icons.LOGOUT),
             ],
         )

@@ -378,18 +378,14 @@ def build_topics_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Control:
         ),
     )
 
-    items: List[ft.Control] = [
-        ft.Row(
-            [
-                ft.FilledButton("Extract (AI)", bgcolor=app.p.accent, color=app._on_primary(), disabled=app.topics_busy, on_click=lambda _: extract(True)),
-                ft.OutlinedButton("Local Parse", disabled=app.topics_busy, on_click=lambda _: extract(False)),
-                ft.OutlinedButton("Approve All", on_click=approve_all) if topics else ft.Container(),
-                ft.OutlinedButton("+ Topic", on_click=add_topic_dialog),
-            ],
-            wrap=True,
-            spacing=6,
-        )
+    topic_actions: List[ft.Control] = [
+        ft.FilledButton("Extract (AI)", bgcolor=app.p.accent, color=app._on_primary(), disabled=app.topics_busy, on_click=lambda _: extract(True)),
+        ft.OutlinedButton("Local Parse", disabled=app.topics_busy, on_click=lambda _: extract(False)),
     ]
+    if topics:
+        topic_actions.append(ft.OutlinedButton("Approve All", on_click=approve_all))
+    topic_actions.append(ft.OutlinedButton("+ Topic", on_click=add_topic_dialog))
+    items: List[ft.Control] = [ft.Row(topic_actions, wrap=True, spacing=6)]
 
     if app.topics_busy or app.is_busy("topics_export") or app.is_busy("topics_approve"):
         label = app.topics_status or ("Exporting study pack…" if app.is_busy("topics_export") else "Approving topics…")

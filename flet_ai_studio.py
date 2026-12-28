@@ -570,7 +570,7 @@ def build_quiz_player_view(app: "RecallFletApp") -> ft.Control:
             )
         )
 
-    explanation_box: ft.Control = ft.Container()
+    explanation_box: Optional[ft.Control] = None
     if picked is not None and q.get("explanation"):
         ok = picked == correct_idx
         explanation_box = app._card(
@@ -625,7 +625,7 @@ def build_quiz_player_view(app: "RecallFletApp") -> ft.Control:
                         ft.Text(f"Question {idx + 1}", size=11, weight=ft.FontWeight.W_600, color=app.p.muted),
                         ft.Text(str(q.get("question") or ""), font_family=FONT_SERIF, size=18, weight=ft.FontWeight.W_600, color=app.p.ink),
                         *opt_controls,
-                        explanation_box,
+                        *([explanation_box] if explanation_box is not None else []),
                         ft.Row(nav_btns, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     ],
                 ),
@@ -843,7 +843,7 @@ def build_pr_detail_view(app: "RecallFletApp") -> ft.Control:
             content=ft.Column(
                 [
                     header,
-                    loading_bar(app.p) if app.is_busy("pr_draft") else ft.Container(),
+                    *([loading_bar(app.p)] if app.is_busy("pr_draft") else []),
                     ft.ListView(
                         expand=True,
                         padding=16,
@@ -1020,9 +1020,15 @@ def build_pr_detail_view(app: "RecallFletApp") -> ft.Control:
 # Python Math & Stats Verifier Card (in More tab)
 # ------------------------------------------------------------------
 def build_math_verifier_card(app: "RecallFletApp") -> ft.Control:
-    expr_f = app._tf(label="Numbers (comma-sep) or math expression", value=app.math_input, hint_text="e.g. 12, 15, 18, 22 OR (15+20)/2")
+    expr_f = app._tf(
+        label="Numbers (comma-sep) or expression",
+        value=app.math_input,
+        hint_text="e.g. 12, 15, 18, 22 OR (15+20)/2",
+        max_lines=1,
+        expand=True,
+    )
 
-    def verify(_: Any) -> None:
+    def verify(_: Any = None) -> None:
         raw = (expr_f.value or "").strip()
         if not raw or app.is_busy("math"):
             return
@@ -1041,15 +1047,21 @@ def build_math_verifier_card(app: "RecallFletApp") -> ft.Control:
 
         app._run_bg("math", _do)
 
-    return app._card(
-        ft.Column(
-            [
-                ft.Text("Python Math & Stats Verifier", size=14, weight=ft.FontWeight.W_600, color=app.p.ink),
-                ft.Row([expr_f, busy_filled_button("Verify", "Verifying…", app.is_busy("math"), verify, app.p, app._on_primary())], spacing=6),
-                ft.Text(app.math_result, font_family=FONT_MONO, size=11, color=app.p.accent, selectable=True)
-                if app.math_result
-                else ft.Container(),
-            ],
-            spacing=8,
+    expr_f.on_submit = verify
+
+    actions: List[ft.Control] = [
+        busy_filled_button("Verify", "Verifying…", app.is_busy("math"), verify, app.p, app._on_primary(), icon=ft.Icons.CALCULATE_OUTLINED),
+    ]
+    if app.math_result or app.math_input:
+        actions.append(
+            ft.TextButton("Clear", disabled=app.is_busy("math"), on_click=lambda _: (setattr(app, "math_input", ""), setattr(app, "math_result", ""), app.render()))
         )
-    )
+
+    controls: List[ft.Control] = [
+        ft.Text("Python Math & Stats Verifier", size=14, weight=ft.FontWeight.W_600, color=app.p.ink),
+        ft.Row([expr_f]),
+        ft.Row(actions, spacing=8, tight=True),
+    ]
+    if app.math_result:
+        controls.append(ft.Text(app.math_result, font_family=FONT_MONO, size=11, color=app.p.accent, selectable=True))
+    return app._card(ft.Column(controls, spacing=8, tight=True))
