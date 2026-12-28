@@ -1796,7 +1796,9 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
         try:
             key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
             return await run_in_threadpool(
-                lambda: _run_with_user_key(
+                lambda: _run_with_user_key_and_cache(
+                    get_store(),
+                    user["user_id"],
                     key,
                     lambda: synthesize_speech(
                         str(body.get("text") or ""),
@@ -1891,7 +1893,9 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             key = await run_in_threadpool(lambda: _require_user_sarvam_key(user["user_id"]))
             _cid, title, content = await run_in_threadpool(lambda: _chapter_or_body(user["user_id"], body))
             return await run_in_threadpool(
-                lambda: _run_with_user_key(
+                lambda: _run_with_user_key_and_cache(
+                    get_store(),
+                    user["user_id"],
                     key,
                     lambda: voice_tutor_turn(
                         title, content,
@@ -2424,6 +2428,7 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
             def grade_all():
                 from datetime import datetime, timezone
                 results = []
+                pending_events = []
                 earned_total = 0.0
                 possible_total = 0.0
                 weak_labels = []
@@ -2473,16 +2478,15 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                         "topicLabel": q.get("topic_label", ""),
                         **res,
                     })
-                    st.record_learning_event(
-                        uid,
-                        chapter_id=asmt.get("chapterId") or "",
-                        topic_id=q.get("topic_id") or None,
-                        event_type=ev_type,
-                        score_pct=float(res["score_pct"]),
-                        marks_earned=float(res["marks_earned"]),
-                        marks_possible=float(res["marks_possible"]),
-                        meta={"assessment_id": assessment_id, "question_id": qid},
-                    )
+                    pending_events.append({
+                        "chapter_id": asmt.get("chapterId") or "",
+                        "topic_id": q.get("topic_id") or None,
+                        "event_type": ev_type,
+                        "score_pct": float(res["score_pct"]),
+                        "marks_earned": float(res["marks_earned"]),
+                        "marks_possible": float(res["marks_possible"]),
+                        "meta": {"assessment_id": assessment_id, "question_id": qid},
+                    })
                 pct = round((earned_total / possible_total) * 100.0, 1) if possible_total > 0 else 0.0
                 attempt = {
                     "submittedAt": datetime.now(timezone.utc).isoformat(),
@@ -2493,6 +2497,8 @@ def create_app(store: Optional[Any] = None) -> FastAPI:
                     "weakTopicLabels": sorted(set(weak_labels)),
                 }
                 saved = st.record_assessment_attempt(uid, assessment_id, attempt)
+                for ev in pending_events:
+                    st.record_learning_event(uid, **ev)
                 return {"assessment": saved, "attempt": attempt}
 
             return await run_in_threadpool(grade_all)

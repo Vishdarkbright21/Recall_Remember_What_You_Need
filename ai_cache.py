@@ -203,6 +203,9 @@ def set_json(
 
 
 def get_tts(cache_key: str) -> Optional[Dict[str, Any]]:
+    custom_get = _CUSTOM_CACHE_GET.get()
+    if custom_get is not None:
+        return custom_get(cache_key)
     if _GLOBAL_CACHE_DISABLED.get():
         return None
     now = _now()
@@ -244,6 +247,10 @@ def set_tts(
     ttl_sec: float = 30 * 24 * 3600,
     max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> None:
+    custom_set = _CUSTOM_CACHE_SET.get()
+    if custom_set is not None:
+        custom_set(cache_key, "tts", model, result, ttl_sec=ttl_sec)
+        return
     if _GLOBAL_CACHE_DISABLED.get():
         return
     audio_b64 = str(result.get("audio_base64") or "")

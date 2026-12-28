@@ -109,6 +109,56 @@ class TestSecurityReliabilityFixes(unittest.TestCase):
         self.assertEqual(res["processed_pages"], pdf_service.MAX_PAGES)
         self.assertIn("5 page(s) skipped", res["warning"])
 
+    def test_per_user_tts_cache_works_when_global_cache_disabled(self):
+        import ai_cache
+
+        mem = {}
+        getter = lambda k: mem.get(k)
+        setter = lambda k, ep, model, payload, ttl_sec=0: mem.__setitem__(k, payload)
+        with ai_cache.disable_global_cache(), ai_cache.use_custom_cache(getter, setter):
+            ai_cache.set_tts("tts-k1", "bulbul:v4-flash", {"audio_base64": "QQ==", "mime_type": "audio/mpeg"})
+            hit = ai_cache.get_tts("tts-k1")
+        self.assertEqual(hit["audio_base64"], "QQ==")
+        self.assertEqual(hit["mime_type"], "audio/mpeg")
+
+    def test_assessment_submit_does_not_record_partial_events_on_ai_failure(self):
+        events = []
+
+        class _AsmtStore(_FakeSecStore):
+            def get_decrypted_user_api_key(self, uid):
+                return "sk_test"
+
+            def get_assessment(self, uid, aid):
+                return {
+                    "id": aid,
+                    "chapterId": "ch1",
+                    "language": "en-IN",
+                    "questions": [
+                        {"id": "q1", "kind": "mcq", "prompt": "1+1?", "options": ["1", "2", "3", "4"], "answer_index": 1, "marks": 1},
+                        {"id": "q2", "kind": "short", "prompt": "Explain.", "model_answer": "Ans", "marks": 5},
+                    ],
+                }
+
+            def read_chapter(self, uid, cid):
+                return {"id": cid, "title": "Math", "content": "1+1=2"}
+
+            def record_learning_event(self, uid, **kw):
+                events.append(kw)
+
+            def record_assessment_attempt(self, uid, aid, attempt):
+                return {"id": aid, "attempts": [attempt]}
+
+        client = TestClient(app_fastapi.create_app(store=_AsmtStore()))
+        client.cookies.set(app_fastapi.SESSION_COOKIE_NAME, "tok")
+        with patch.object(app_fastapi.learning_ai, "evaluate_descriptive_answer", side_effect=RuntimeError("AI down")):
+            r = client.post(
+                "/api/learning/assessments/a1/submit",
+                headers={"X-CSRF-Token": "csrf1"},
+                json={"answers": {"q1": 1, "q2": "My descriptive answer"}},
+            )
+        self.assertEqual(r.status_code, 502)
+        self.assertEqual(events, [])
+
 
 if __name__ == "__main__":
     unittest.main()
