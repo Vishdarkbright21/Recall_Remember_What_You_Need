@@ -499,6 +499,58 @@
     } catch {}
   }
 
+  function buildMcpConfigJson(token) {
+    const bearer = token || "YOUR_MCP_TOKEN";
+    return JSON.stringify(
+      {
+        mcpServers: {
+          recall: {
+            url: `${window.location.origin}/api/mcp`,
+            headers: {
+              Authorization: `Bearer ${bearer}`
+            }
+          }
+        }
+      },
+      null,
+      2
+    );
+  }
+
+  async function copyTextWithFeedback(text, btn, okLabel = "Copied!") {
+    let copied = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {}
+    }
+    if (!copied) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      ta.style.top = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        copied = document.execCommand("copy");
+      } catch {}
+      document.body.removeChild(ta);
+    }
+    if (copied && btn) {
+      const prev = btn.dataset.origLabel || btn.textContent;
+      btn.dataset.origLabel = prev;
+      btn.textContent = okLabel;
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(() => {
+        btn.textContent = prev;
+      }, 1500);
+    }
+    return copied;
+  }
+
   function openSettingsModal(feedbackMsg = "", isInfo = false) {
     const fb = el("settings-feedback");
     if (feedbackMsg) {
@@ -508,7 +560,16 @@
     } else {
       fb.hidden = true;
     }
-    el("settings-token-created").hidden = true;
+    const createdBox = el("settings-token-created");
+    if (createdBox) {
+      createdBox.textContent = "";
+      createdBox.hidden = true;
+    }
+    const mcpSnippet = buildMcpConfigJson("");
+    const snippetEl = el("settings-mcp-snippet");
+    if (snippetEl) snippetEl.textContent = mcpSnippet;
+    const copyBtn = el("settings-copy-mcp-btn");
+    if (copyBtn) copyBtn.onclick = () => copyTextWithFeedback(mcpSnippet, copyBtn);
     el("settings-overlay").hidden = false;
     refreshSettingsModal();
   }
@@ -816,17 +877,18 @@
             <button class="btn btn-primary" id="empty-upload-btn" type="button">Upload PDF / Image</button>
             <button class="btn btn-secondary" id="empty-new-btn" type="button">+ New Chapter</button>
           </div>
-          <p class="muted small" style="margin-top:8px">Connect any MCP client to <code>mcp_server.py</code> (${escapeHtml((el("mcp-count")?.textContent || "29 MCP").replace(/MCP$/i, "tools"))} for reading, proposal-only edits, PDF import, and Sarvam AI):</p>
-          <pre><code>{
-  "mcpServers": {
-    "recall": {
-      "command": "python",
-      "args": ["mcp_server.py"]
-    }
-  }
-}</code></pre>
+          <p class="muted small" style="margin-top:8px">Connect any MCP client to <code>${escapeHtml(window.location.origin)}/api/mcp</code> (${escapeHtml((el("mcp-count")?.textContent || "29 MCP").replace(/MCP$/i, "tools"))} for reading, proposal-only edits, PDF import, and Sarvam AI):</p>
+          <div style="display:flex;justify-content:flex-end;margin-bottom:6px">
+            <button class="btn btn-secondary btn-sm" id="empty-copy-mcp-btn" type="button">Copy MCP Config</button>
+          </div>
+          <pre><code id="empty-mcp-snippet"></code></pre>
         </div>
       `;
+      const emptyMcpJson = buildMcpConfigJson("");
+      const emptySnippetEl = el("empty-mcp-snippet");
+      if (emptySnippetEl) emptySnippetEl.textContent = emptyMcpJson;
+      const emptyCopyBtn = el("empty-copy-mcp-btn");
+      if (emptyCopyBtn) emptyCopyBtn.onclick = () => copyTextWithFeedback(emptyMcpJson, emptyCopyBtn);
       el("empty-upload-btn").onclick = () => window.RecallLibrary ? window.RecallLibrary.openImportFirstModal() : el("pdf-input").click();
       el("empty-new-btn").onclick = () => window.RecallLibrary ? window.RecallLibrary.openNewChapterModal() : el("new-chapter-btn").click();
       if (window.RecallLibrary) window.RecallLibrary.renderChapterAttachments(null);
@@ -1489,7 +1551,47 @@
         const created = await apiPost("/api/settings/tokens", { label });
         el("settings-token-label").value = "";
         const box = el("settings-token-created");
-        box.textContent = `Copy now (shown once): ${created.token} — MCP endpoint: ${window.location.origin}/api/mcp (Authorization: Bearer <token>)`;
+        const configJson = buildMcpConfigJson(created.token);
+        box.textContent = "";
+
+        const heading = document.createElement("div");
+        heading.style.fontWeight = "600";
+        heading.style.marginBottom = "6px";
+        heading.textContent = "Copy now (shown once):";
+
+        const pre = document.createElement("pre");
+        pre.style.margin = "0 0 8px";
+        pre.style.overflowX = "auto";
+        const code = document.createElement("code");
+        code.textContent = configJson;
+        pre.appendChild(code);
+
+        const actions = document.createElement("div");
+        actions.className = "voice-row";
+
+        const copyTokBtn = document.createElement("button");
+        copyTokBtn.type = "button";
+        copyTokBtn.className = "btn btn-secondary btn-sm";
+        copyTokBtn.textContent = "Copy Token";
+        copyTokBtn.onclick = () => copyTextWithFeedback(created.token, copyTokBtn);
+
+        const copyCfgBtn = document.createElement("button");
+        copyCfgBtn.type = "button";
+        copyCfgBtn.className = "btn btn-primary btn-sm";
+        copyCfgBtn.textContent = "Copy MCP Config";
+        copyCfgBtn.onclick = () => copyTextWithFeedback(configJson, copyCfgBtn);
+
+        const hideBtn = document.createElement("button");
+        hideBtn.type = "button";
+        hideBtn.className = "btn btn-ghost btn-sm";
+        hideBtn.textContent = "Hide";
+        hideBtn.onclick = () => {
+          box.textContent = "";
+          box.hidden = true;
+        };
+
+        actions.append(copyTokBtn, copyCfgBtn, hideBtn);
+        box.append(heading, pre, actions);
         box.hidden = false;
         await refreshSettingsModal();
       };
