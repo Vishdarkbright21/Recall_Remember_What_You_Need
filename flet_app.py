@@ -333,9 +333,11 @@ class RecallFletApp:
         self.file_picker = ft.FilePicker(on_upload=self._on_file_upload)
         self.audio_player: Optional[fta.Audio] = None
         self.audio_recorder = ftar.AudioRecorder()
+        self.clipboard = ft.Clipboard()
         if hasattr(self.page, "services"):
             self.page.services.append(self.file_picker)
             self.page.services.append(self.audio_recorder)
+            self.page.services.append(self.clipboard)
             if self.prefs is not None:
                 self.page.services.append(self.prefs)
 
@@ -598,6 +600,38 @@ class RecallFletApp:
     def cycle_theme(self) -> None:
         idx = THEME_ORDER.index(self.theme_name) if self.theme_name in THEME_ORDER else 0
         self.set_theme(THEME_ORDER[(idx + 1) % len(THEME_ORDER)])
+
+    def _build_mcp_config_json(self, token: str = "") -> str:
+        url = f"{self.client.base_url.rstrip('/')}/api/mcp"
+        return json.dumps(
+            {
+                "mcpServers": {
+                    "recall": {
+                        "url": url,
+                        "headers": {
+                            "Authorization": f"Bearer {token or 'YOUR_MCP_TOKEN'}",
+                        },
+                    }
+                }
+            },
+            indent=2,
+        )
+
+    def _copy_text(self, value: str, label: str = "Copied") -> None:
+        if hasattr(self.page, "run_task"):
+            async def _do_copy() -> None:
+                try:
+                    await self.clipboard.set(value)
+                    self.toast(f"{label} copied to clipboard")
+                except Exception as exc:
+                    self.toast(f"Copy failed: {exc}", is_error=True)
+
+            try:
+                self.page.run_task(_do_copy)
+                return
+            except Exception:
+                pass
+        self.toast("Clipboard unavailable", is_error=True)
 
     def toast(self, message: str, is_error: bool = False) -> None:
         with self._ui_lock:
@@ -3876,12 +3910,59 @@ class RecallFletApp:
                 ft.TextButton("Delete", disabled=self.is_busy("del_key"), on_click=lambda _: self._run_bg("del_key", lambda: (self.client.delete_api_key(), self.refresh_settings()), toast_ok="Personal key removed"))
             )
 
+        mcp_url = f"{self.client.base_url.rstrip('/')}/api/mcp"
         mcp_card_controls: List[ft.Control] = [
             ft.Text(f"MCP Tokens ({len(self.tokens)} active · {self.health_info.get('remote_mcp_tools', 16)} tools)", size=14, weight=ft.FontWeight.W_600, color=self.p.ink),
+            ft.Text(mcp_url, font_family=FONT_MONO, size=10, color=self.p.muted, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
             ft.Row([token_label_f, busy_ring(self.p.accent, size=18) if self.is_busy("add_token") else ft.IconButton(icon=ft.Icons.ADD_CIRCLE, icon_color=self.p.accent, on_click=create_mcp_token)], spacing=4),
         ]
         if self.new_token_plaintext:
-            mcp_card_controls.append(ft.Text(f"New token: {self.new_token_plaintext}", font_family=FONT_MONO, size=10, color=self.p.accent, selectable=True))
+            tok = self.new_token_plaintext
+            cfg_with_tok = self._build_mcp_config_json(tok)
+            mcp_card_controls.append(
+                ft.Container(
+                    padding=10,
+                    bgcolor=self.p.bg,
+                    border=ft.Border.all(1, self.p.accent),
+                    border_radius=RADIUS_SM,
+                    content=ft.Column(
+                        [
+                            ft.Row(
+                                [
+                                    ft.Text("Copy now (shown once):", size=11, weight=ft.FontWeight.W_600, color=self.p.accent, expand=True),
+                                    ft.TextButton("Hide", on_click=lambda _: (setattr(self, "new_token_plaintext", ""), self.render())),
+                                ],
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                            ft.Text(tok, font_family=FONT_MONO, size=10, color=self.p.ink, selectable=True, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+                            ft.Row(
+                                [
+                                    ft.OutlinedButton("Copy Token", expand=True, on_click=lambda _, _t=tok: self._copy_text(_t, "Token")),
+                                    ft.FilledButton("Copy Config", bgcolor=self.p.accent, color=self._on_primary(), expand=True, on_click=lambda _, _c=cfg_with_tok: self._copy_text(_c, "MCP config")),
+                                ],
+                                spacing=6,
+                            ),
+                        ],
+                        spacing=6,
+                        tight=True,
+                    ),
+                )
+            )
+        else:
+            template_cfg = self._build_mcp_config_json("")
+            mcp_card_controls.append(
+                ft.Row(
+                    [
+                        ft.OutlinedButton(
+                            "Copy MCP Config",
+                            icon=ft.Icons.CONTENT_COPY,
+                            on_click=lambda _, _c=template_cfg: self._copy_text(_c, "MCP config"),
+                        )
+                    ],
+                    tight=True,
+                )
+            )
         mcp_card_controls.extend(token_rows)
 
         acct_card_controls: List[ft.Control] = [
