@@ -565,6 +565,7 @@ def build_quiz_player_view(app: "RecallFletApp") -> ft.Control:
                 bgcolor=bg,
                 border=ft.Border.all(1.5 if (is_picked or (picked is not None and oi == correct_idx)) else 1, border_c),
                 border_radius=RADIUS_MD,
+                ink=(picked is None),
                 on_click=None if picked is not None else (lambda _, _i=oi: pick(_i)),
                 content=ft.Text(f"{chr(65 + oi)}.  {opt_text}", size=13, color=fg),
             )
@@ -744,13 +745,14 @@ def build_flashcards_section(app: "RecallFletApp") -> List[ft.Control]:
     )
 
     if app.fc_flipped:
+        rate_style = ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=4, vertical=10))
         controls.append(
             ft.Row(
                 [
-                    ft.FilledButton("Again", bgcolor=app.p.del_bg, color=app.p.del_ink, expand=True, on_click=lambda _: rate("again")),
-                    ft.FilledButton("Hard", bgcolor=app.p.amber_soft, color=app.p.amber, expand=True, on_click=lambda _: rate("hard")),
-                    ft.FilledButton("Good", bgcolor=app.p.accent_soft, color=app.p.accent, expand=True, on_click=lambda _: rate("good")),
-                    ft.FilledButton("Easy", bgcolor=app.p.add_bg, color=app.p.add_ink, expand=True, on_click=lambda _: rate("easy")),
+                    ft.FilledButton("Again", bgcolor=app.p.del_bg, color=app.p.del_ink, expand=True, style=rate_style, on_click=lambda _: rate("again")),
+                    ft.FilledButton("Hard", bgcolor=app.p.amber_soft, color=app.p.amber, expand=True, style=rate_style, on_click=lambda _: rate("hard")),
+                    ft.FilledButton("Good", bgcolor=app.p.accent_soft, color=app.p.accent, expand=True, style=rate_style, on_click=lambda _: rate("good")),
+                    ft.FilledButton("Easy", bgcolor=app.p.add_bg, color=app.p.add_ink, expand=True, style=rate_style, on_click=lambda _: rate("easy")),
                 ],
                 spacing=6,
             )
@@ -1009,10 +1011,21 @@ def build_pr_detail_view(app: "RecallFletApp") -> ft.Control:
         ], spacing=4)))
     body_items.append(app._card(ft.Column(diff_lines or [ft.Text("No diff lines.", size=12, color=app.p.muted)], spacing=0), padding=6))
 
+    pr_loading = app.is_busy("open_pr")
+    if pr_loading:
+        body_items = [*skeleton_cards(app.p, count=3)]
     return ft.Container(
         expand=True,
         bgcolor=app.p.bg,
-        content=ft.Column([header, ft.ListView(expand=True, padding=16, spacing=10, controls=body_items)], spacing=0, expand=True),
+        content=ft.Column(
+            [
+                header,
+                *([loading_bar(app.p)] if pr_loading else []),
+                ft.ListView(expand=True, padding=16, spacing=10, controls=body_items),
+            ],
+            spacing=0,
+            expand=True,
+        ),
     )
 
 

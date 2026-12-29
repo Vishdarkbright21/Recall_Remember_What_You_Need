@@ -288,6 +288,7 @@ class RecallFletApp:
         self._tts_temp_path: Optional[str] = None
         self.tts_active_label: str = ""
         self.tts_playing: bool = False
+        self.tts_paused: bool = False
         self.tts_pace: float = 1.0
         self.last_tts_bytes: Optional[bytes] = None
         self.last_tts_text: str = ""
@@ -296,6 +297,7 @@ class RecallFletApp:
         self.tts_chunk_index: int = 0
         self._tts_auto_advance: bool = False
         self._tts_prefetch_inflight: set[str] = set()
+        self._tts_gen: int = 0
 
         # More tools state
         self.math_input: str = ""
@@ -317,6 +319,7 @@ class RecallFletApp:
         self.pr_merge_label: str = ""
         self.topics_status: str = ""
         self.doc_status: str = ""
+        self._nav_bar: Optional[ft.NavigationBar] = None
 
         # Pomodoro state
         self.timer_seconds = 25 * 60
@@ -349,7 +352,73 @@ class RecallFletApp:
             self.page.window.height = 900
             self.page.window.min_width = 360
             self.page.window.min_height = 640
+        self._wire_back_handler()
         apply_theme(self.page, self.theme_name)
+
+    def _wire_back_handler(self) -> None:
+        views = getattr(self.page, "views", None)
+        if not views:
+            return
+        root_view = views[0]
+        if hasattr(root_view, "can_pop") and hasattr(root_view, "on_confirm_pop"):
+            root_view.can_pop = False
+            root_view.on_confirm_pop = self._handle_back_press
+
+    async def _handle_back_press(self, e: Any) -> None:
+        views = getattr(self.page, "views", None)
+        root_view = views[0] if views else None
+        handled = False
+        if self.active_quiz is not None:
+            self.active_quiz = None
+            self.quiz_answers = {}
+            self.quiz_index = 0
+            self.quiz_submitted = False
+            handled = True
+        elif self.active_assessment is not None:
+            self.active_assessment = None
+            self.asmt_answers = {}
+            self.asmt_attempt = None
+            self.asmt_submitting = False
+            handled = True
+        elif self.active_pr is not None:
+            if self.pr_editing:
+                self.pr_editing = False
+            else:
+                self.active_pr = None
+                self.pr_prism_result = ""
+                self.pr_prism_busy = False
+            handled = True
+        elif self.documents_open:
+            self.documents_open = False
+            handled = True
+        elif self.reader_chapter is not None and self.reader_topics_open:
+            self.reader_topics_open = False
+            self.active_topic_pack_md = ""
+            handled = True
+        elif self.reader_chapter is not None and self.reader_attachments_open:
+            self.reader_attachments_open = False
+            handled = True
+        elif self.reader_chapter is not None and self.reader_studio:
+            self.reader_studio = False
+            handled = True
+        elif self.reader_chapter is not None and self.reader_editing:
+            self.reader_editing = False
+            self.reader_draft_title = None
+            self.reader_draft_content = None
+            handled = True
+        elif self.reader_chapter is not None:
+            self._close_reader()
+            handled = True
+            if root_view is not None and hasattr(root_view, "confirm_pop"):
+                await root_view.confirm_pop(False)
+            return
+        elif self.client.user and self.active_tab != 0:
+            self.active_tab = 0
+            handled = True
+        if handled:
+            self.render()
+        if root_view is not None and hasattr(root_view, "confirm_pop"):
+            await root_view.confirm_pop(not handled)
 
     def _load_saved_prefs(self) -> None:
         if self.prefs is None or not hasattr(self.page, "run_task"):
@@ -396,8 +465,10 @@ class RecallFletApp:
         self._recording_path = None
         self.recording_target = ""
         self.tts_playing = False
+        self.tts_paused = False
         self.tts_active_label = ""
         self._tts_auto_advance = False
+        self._tts_gen += 1
         if hasattr(self.page, "run_task"):
             async def _cleanup() -> None:
                 await stop_and_release_audio(self.page, old_player, old_tts_path)
@@ -474,6 +545,7 @@ class RecallFletApp:
         self.tts_chunk_index = 0
         self._tts_auto_advance = False
         self._tts_prefetch_inflight.clear()
+        self._tts_gen += 1
         self._release_media_async()
         self.tutor_messages = []
         self.tutor_chapter_id = ""
@@ -488,6 +560,7 @@ class RecallFletApp:
         self.recording_target = ""
         self.tts_active_label = ""
         self.tts_playing = False
+        self.tts_paused = False
         self.last_tts_bytes = None
         self.math_input = ""
         self.math_result = ""
@@ -771,6 +844,22 @@ class RecallFletApp:
     # ------------------------------------------------------------------
     # Audio & File Picker Hardware Helpers (Mobile-Safe TTS, STT, Dictate, Doc AI)
     # ------------------------------------------------------------------
+    def _attach_audio_service(self, player: fta.Audio) -> None:
+        if getattr(player, "parent", None) is not None:
+            return
+        registry = getattr(self.page, "_services", None)
+        if registry is not None and hasattr(registry, "register_service"):
+            if player in (getattr(registry, "_services", None) or ()):
+                return
+            try:
+                registry.register_service(player)
+                return
+            except Exception:
+                pass
+        services = getattr(self.page, "services", None)
+        if services is not None and player not in services:
+            services.append(player)
+
     def _play_audio_bytes(
         self,
         wav_bytes: bytes,
@@ -779,12 +868,17 @@ class RecallFletApp:
         cached_path: Optional[str] = None,
     ) -> None:
         safe_pace = clamp_playback_rate(pace)
+        self._tts_gen += 1
+        gen = self._tts_gen
         self.last_tts_bytes = wav_bytes
         self.tts_active_label = label
         self.tts_playing = True
+        self.tts_paused = False
         self.tts_pace = safe_pace
         old_player = self.audio_player
         old_temp = self._tts_temp_path
+        self.audio_player = None
+        self._tts_temp_path = None
 
         try:
             if cached_path and not is_web(self.page) and os.path.isfile(cached_path):
@@ -793,33 +887,54 @@ class RecallFletApp:
                 src, new_temp = prepare_tts_source(wav_bytes, web_mode=is_web(self.page))
         except Exception as exc:
             self.tts_playing = False
+            self.tts_paused = False
             self.tts_active_label = ""
             self.toast(f"Audio error: {exc}", is_error=True)
             return
 
-        def _on_audio_state(ev: fta.AudioStateChangeEvent) -> None:
-            if ev.state in (fta.AudioState.COMPLETED, fta.AudioState.STOPPED, fta.AudioState.DISPOSED):
-                if self.audio_player is new_player and self.tts_playing:
+        def _create_player() -> fta.Audio:
+            created: List[fta.Audio] = []
+
+            def _on_audio_state(ev: fta.AudioStateChangeEvent) -> None:
+                if not created or self.audio_player is not created[0]:
+                    return
+                if ev.state == fta.AudioState.PAUSED:
+                    if self.tts_playing or not self.tts_paused:
+                        self.tts_playing = False
+                        self.tts_paused = True
+                        self.render()
+                    return
+                if ev.state == fta.AudioState.PLAYING:
+                    if not self.tts_playing or self.tts_paused:
+                        self.tts_playing = True
+                        self.tts_paused = False
+                        self.render()
+                    return
+                if ev.state in (fta.AudioState.COMPLETED, fta.AudioState.STOPPED, fta.AudioState.DISPOSED):
+                    was_active = self.tts_playing or self.tts_paused
                     self.tts_playing = False
+                    self.tts_paused = False
                     if (
                         ev.state == fta.AudioState.COMPLETED
+                        and was_active
                         and self._tts_auto_advance
                         and self.tts_chunk_index + 1 < len(self.tts_chunks)
                     ):
                         self._play_tts_chunk(self.tts_chunk_index + 1)
                         return
-                    self.render()
+                    if was_active:
+                        self.render()
 
-        self._tts_temp_path = new_temp
-        new_player = fta.Audio(
-            src=src,
-            autoplay=True,
-            playback_rate=safe_pace,
-            release_mode=fta.ReleaseMode.STOP,
-            context=build_speaker_audio_context(),
-            on_state_change=_on_audio_state,
-        )
-        self.audio_player = new_player
+            player = fta.Audio(
+                src=src,
+                autoplay=True,
+                playback_rate=safe_pace,
+                release_mode=fta.ReleaseMode.STOP,
+                context=build_speaker_audio_context(),
+                on_state_change=_on_audio_state,
+            )
+            created.append(player)
+            return player
 
         if hasattr(self.page, "services"):
             if hasattr(self.page, "run_task"):
@@ -829,12 +944,25 @@ class RecallFletApp:
                         self._recording_path = None
                         self.recording_target = ""
                     await stop_and_release_audio(self.page, old_player, old_temp)
-                    self.page.services.append(new_player)
+                    if gen != self._tts_gen:
+                        cleanup_temp_file(new_temp)
+                        return
+                    new_player = _create_player()
+                    self._attach_audio_service(new_player)
+                    self._tts_temp_path = new_temp
+                    self.audio_player = new_player
                     self.render()
 
                 self.page.run_task(_swap)
                 return
-            self.page.services.append(new_player)
+            new_player = _create_player()
+            self._attach_audio_service(new_player)
+            self._tts_temp_path = new_temp
+            self.audio_player = new_player
+        else:
+            new_player = _create_player()
+            self._tts_temp_path = new_temp
+            self.audio_player = new_player
         cleanup_temp_file(old_temp)
         self.render()
 
@@ -1016,14 +1144,60 @@ class RecallFletApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def toggle_tts_pause(self) -> None:
+        player = self.audio_player
+        if player is None:
+            if not self.tts_playing and self.last_tts_bytes:
+                self._replay_tts()
+            return
+        if not self.tts_playing and not self.tts_paused:
+            if self.last_tts_bytes:
+                self._replay_tts()
+            return
+        want_pause = self.tts_playing
+        self.tts_playing = not want_pause
+        self.tts_paused = want_pause
+        self.render()
+        if hasattr(self.page, "run_task"):
+            async def _toggle() -> None:
+                try:
+                    if self.audio_player is not player:
+                        return
+                    if isinstance(player, ft.BaseControl) and getattr(player, "parent", None) is None:
+                        self._attach_audio_service(player)
+                    if isinstance(player, ft.BaseControl) and getattr(player, "parent", None) is None:
+                        self.tts_playing = want_pause
+                        self.tts_paused = not want_pause
+                        self.render()
+                        return
+                    if want_pause:
+                        await player.pause()
+                    else:
+                        await player.resume()
+                except Exception as exc:
+                    if self.audio_player is player:
+                        self.tts_playing = want_pause
+                        self.tts_paused = not want_pause
+                        self.render()
+                        if "must be added to the page first" not in str(exc).lower():
+                            self.toast(f"Playback error: {exc}", is_error=True)
+
+            try:
+                self.page.run_task(_toggle)
+                return
+            except Exception:
+                pass
+
     def stop_tts(self) -> None:
         old_player = self.audio_player
         old_temp = self._tts_temp_path
         self.audio_player = None
         self._tts_temp_path = None
         self.tts_playing = False
+        self.tts_paused = False
         self.tts_active_label = ""
         self._tts_auto_advance = False
+        self._tts_gen += 1
         if hasattr(self.page, "run_task"):
             async def _stop() -> None:
                 await stop_and_release_audio(self.page, old_player, old_temp)
@@ -1059,44 +1233,70 @@ class RecallFletApp:
             )
         if not self.tts_active_label:
             return None
-        mini_controls: List[ft.Control] = [
-            ft.Icon(ft.Icons.GRAPHIC_EQ, size=18, color=self.p.accent),
-            ft.Text(self.tts_active_label, size=12, color=self.p.ink, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-        ]
-        if len(self.tts_chunks) > 1:
-            mini_controls.append(
-                ft.IconButton(
-                    icon=ft.Icons.SKIP_PREVIOUS,
-                    icon_size=16,
-                    tooltip="Previous chunk",
-                    disabled=self.tts_chunk_index <= 0,
-                    on_click=lambda _: self._play_tts_chunk(self.tts_chunk_index - 1),
-                )
-            )
-            mini_controls.append(
-                ft.IconButton(
-                    icon=ft.Icons.SKIP_NEXT,
-                    icon_size=16,
-                    tooltip="Next chunk",
-                    disabled=self.tts_chunk_index >= len(self.tts_chunks) - 1,
-                    on_click=lambda _: self._play_tts_chunk(self.tts_chunk_index + 1),
-                )
-            )
-        mini_controls.extend(
-            [
-                ft.TextButton(
-                    f"{self.tts_pace}x",
-                    on_click=lambda _: self._cycle_tts_speed(),
-                ),
-                ft.IconButton(icon=ft.Icons.REPLAY, icon_size=16, tooltip="Replay", on_click=lambda _: self._replay_tts()),
-                ft.IconButton(icon=ft.Icons.STOP_CIRCLE_OUTLINED, icon_size=18, icon_color=self.p.danger, tooltip="Stop", on_click=lambda _: self.stop_tts()),
-            ]
+        play_pause_btn = ft.IconButton(
+            icon=ft.Icons.PAUSE_CIRCLE_FILLED if self.tts_playing else ft.Icons.PLAY_CIRCLE_FILLED,
+            icon_size=24,
+            icon_color=self.p.accent,
+            tooltip="Pause" if self.tts_playing else ("Resume" if self.tts_paused else "Play"),
+            on_click=lambda _: self.toggle_tts_pause(),
         )
+        speed_btn = ft.TextButton(f"{self.tts_pace}x", on_click=lambda _: self._cycle_tts_speed())
+        stop_btn = ft.IconButton(icon=ft.Icons.STOP_CIRCLE_OUTLINED, icon_size=20, icon_color=self.p.danger, tooltip="Stop", on_click=lambda _: self.stop_tts())
+        if len(self.tts_chunks) > 1:
+            content: ft.Control = ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Icon(ft.Icons.GRAPHIC_EQ, size=18, color=self.p.accent),
+                            ft.Text(self.tts_active_label, size=12, color=self.p.ink, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                            ft.Text(f"{self.tts_chunk_index + 1}/{len(self.tts_chunks)}", font_family=FONT_MONO, size=11, color=self.p.muted),
+                            stop_btn,
+                        ],
+                        spacing=4,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Row(
+                        [
+                            ft.IconButton(
+                                icon=ft.Icons.SKIP_PREVIOUS,
+                                icon_size=20,
+                                tooltip="Previous chunk",
+                                disabled=self.tts_chunk_index <= 0,
+                                on_click=lambda _: self._play_tts_chunk(self.tts_chunk_index - 1),
+                            ),
+                            play_pause_btn,
+                            ft.IconButton(
+                                icon=ft.Icons.SKIP_NEXT,
+                                icon_size=20,
+                                tooltip="Next chunk",
+                                disabled=self.tts_chunk_index >= len(self.tts_chunks) - 1,
+                                on_click=lambda _: self._play_tts_chunk(self.tts_chunk_index + 1),
+                            ),
+                            speed_btn,
+                            ft.IconButton(icon=ft.Icons.REPLAY, icon_size=18, tooltip="Replay", on_click=lambda _: self._replay_tts()),
+                        ],
+                        spacing=2,
+                        alignment=ft.MainAxisAlignment.CENTER,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                ],
+                spacing=0,
+                tight=True,
+            )
+        else:
+            single_controls: List[ft.Control] = [
+                ft.Icon(ft.Icons.GRAPHIC_EQ, size=18, color=self.p.accent),
+                ft.Text(self.tts_active_label, size=12, color=self.p.ink, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                play_pause_btn,
+                speed_btn,
+                stop_btn,
+            ]
+            content = ft.Row(single_controls, spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         return ft.Container(
             bgcolor=self.p.sidebar,
             border=ft.Border.only(top=ft.BorderSide(1, self.p.border)),
-            padding=ft.Padding.symmetric(horizontal=12, vertical=6),
-            content=ft.Row(mini_controls, spacing=2),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+            content=content,
         )
 
     def _cycle_tts_speed(self) -> None:
@@ -1417,11 +1617,12 @@ class RecallFletApp:
                     self.render()
                 threading.Thread(target=self._handle_audio_bytes, args=(target, raw, rec_filename), daemon=True).start()
             else:
-                if self.tts_playing:
+                if self.tts_playing or self.tts_paused:
                     await stop_and_release_audio(self.page, self.audio_player, self._tts_temp_path)
                     self.audio_player = None
                     self._tts_temp_path = None
                     self.tts_playing = False
+                    self.tts_paused = False
                     self.tts_active_label = ""
                 if self.recording_target:
                     await cancel_recording_safely(self.audio_recorder, self._recording_path)
@@ -1495,20 +1696,33 @@ class RecallFletApp:
     # ------------------------------------------------------------------
     # Navigation Helpers
     # ------------------------------------------------------------------
-    def start_quiz_player(self, quiz: Dict[str, Any]) -> None:
-        self.reader_studio = False
-        self.reader_chapter = None
-        self._busy_keys.clear()
-        self.workspace_loading = False
-        self.tts_loading = False
-        self.tts_loading_label = ""
-        self.pr_merge_done = 0
-        self.pr_merge_total = 0
-        self.pr_merge_label = ""
-        self.topics_status = ""
-        self.doc_status = ""
-        self.active_pr = None
+    def _clear_overlays(self) -> None:
+        self.active_quiz = None
+        self.quiz_answers = {}
+        self.quiz_index = 0
+        self.quiz_submitted = False
         self.active_assessment = None
+        self.asmt_answers = {}
+        self.asmt_attempt = None
+        self.asmt_submitting = False
+        self.active_pr = None
+        self.pr_prism_result = ""
+        self.pr_prism_busy = False
+        self.pr_editing = False
+        self.documents_open = False
+        self.reader_chapter = None
+        self.reader_studio = False
+        self.reader_topics_open = False
+        self.reader_attachments_open = False
+        self.reader_editing = False
+        self.reader_saving = False
+        self.reader_translated_text = ""
+        self.reader_translating = False
+        self.reader_draft_title = None
+        self.reader_draft_content = None
+
+    def start_quiz_player(self, quiz: Dict[str, Any]) -> None:
+        self._clear_overlays()
         self.active_quiz = quiz
         self.quiz_index = 0
         self.quiz_answers = {}
@@ -1602,7 +1816,7 @@ class RecallFletApp:
         with self._ui_lock:
             self._timer_clock_text = None
             self.page.controls.clear()
-            self.page.navigation_bar = None
+            show_nav = False
             if not self.client.user:
                 body: ft.Control = self._build_auth_view()
             elif self.active_quiz is not None:
@@ -1623,7 +1837,14 @@ class RecallFletApp:
                 body = self._build_reader_view()
             else:
                 body = self._build_shell()
-                self.page.navigation_bar = self._build_nav_bar()
+                show_nav = True
+
+            if show_nav:
+                nav = self._build_nav_bar()
+                if getattr(self.page, "navigation_bar", None) is not nav:
+                    self.page.navigation_bar = nav
+            elif getattr(self.page, "navigation_bar", None) is not None:
+                self.page.navigation_bar = None
 
             mini = self._build_tts_mini_bar() if self.client.user else None
             wrapped = ft.Column([ft.Container(expand=True, content=body), mini], spacing=0, expand=True) if mini is not None else body
@@ -1789,22 +2010,37 @@ class RecallFletApp:
     # ------------------------------------------------------------------
     def _build_nav_bar(self) -> ft.NavigationBar:
         def on_change(e: ft.ControlEvent) -> None:
-            self.active_tab = int(e.control.selected_index or 0)
+            raw = getattr(e, "data", None)
+            if raw is None or raw == "":
+                raw = e.control.selected_index
+            try:
+                idx = max(0, min(4, int(raw or 0)))
+            except (TypeError, ValueError):
+                idx = 0
+            if idx == self.active_tab:
+                return
+            self.active_tab = idx
             self.render()
 
-        return ft.NavigationBar(
-            selected_index=self.active_tab,
-            on_change=on_change,
-            bgcolor=self.p.sidebar,
-            indicator_color=self.p.accent_soft,
-            destinations=[
-                ft.NavigationBarDestination(icon=ft.Icons.HOME_OUTLINED, selected_icon=ft.Icons.HOME, label="Home"),
-                ft.NavigationBarDestination(icon=ft.Icons.MENU_BOOK_OUTLINED, selected_icon=ft.Icons.MENU_BOOK, label="Library"),
-                ft.NavigationBarDestination(icon=ft.Icons.SCHOOL_OUTLINED, selected_icon=ft.Icons.SCHOOL, label="Study"),
-                ft.NavigationBarDestination(icon=ft.Icons.MIC_OUTLINED, selected_icon=ft.Icons.MIC, label="Voice"),
-                ft.NavigationBarDestination(icon=ft.Icons.MORE_HORIZ, selected_icon=ft.Icons.MORE_HORIZ, label="More"),
-            ],
-        )
+        if self._nav_bar is None:
+            self._nav_bar = ft.NavigationBar(
+                selected_index=self.active_tab,
+                on_change=on_change,
+                bgcolor=self.p.sidebar,
+                indicator_color=self.p.accent_soft,
+                destinations=[
+                    ft.NavigationBarDestination(icon=ft.Icons.HOME_OUTLINED, selected_icon=ft.Icons.HOME, label="Home"),
+                    ft.NavigationBarDestination(icon=ft.Icons.MENU_BOOK_OUTLINED, selected_icon=ft.Icons.MENU_BOOK, label="Library"),
+                    ft.NavigationBarDestination(icon=ft.Icons.SCHOOL_OUTLINED, selected_icon=ft.Icons.SCHOOL, label="Study"),
+                    ft.NavigationBarDestination(icon=ft.Icons.MIC_OUTLINED, selected_icon=ft.Icons.MIC, label="Voice"),
+                    ft.NavigationBarDestination(icon=ft.Icons.MORE_HORIZ, selected_icon=ft.Icons.MORE_HORIZ, label="More"),
+                ],
+            )
+        else:
+            self._nav_bar.selected_index = self.active_tab
+            self._nav_bar.bgcolor = self.p.sidebar
+            self._nav_bar.indicator_color = self.p.accent_soft
+        return self._nav_bar
 
     def _build_shell(self) -> ft.Control:
         user_name = (self.client.user or {}).get("displayName") or (self.client.user or {}).get("email") or "User"
@@ -1814,6 +2050,7 @@ class RecallFletApp:
             if self.theme_name == "light"
             else (ft.Icons.WB_SUNNY_OUTLINED if self.theme_name == "dark" else ft.Icons.AUTO_STORIES_OUTLINED)
         )
+        is_refreshing = self.workspace_loading or self.is_busy("refresh")
         header = ft.Container(
             bgcolor=self.p.surface,
             border=ft.Border.only(bottom=ft.BorderSide(1, self.p.border)),
@@ -1839,7 +2076,7 @@ class RecallFletApp:
                             ft.IconButton(icon=theme_icon, icon_size=18, icon_color=self.p.muted, tooltip=f"Theme: {self.theme_name}", on_click=lambda _: self.cycle_theme()),
                             (
                                 ft.Container(width=36, height=36, alignment=ft.Alignment(0, 0), content=busy_ring(self.p.accent, size=16))
-                                if self.workspace_loading
+                                if is_refreshing
                                 else ft.IconButton(icon=ft.Icons.REFRESH, icon_size=18, icon_color=self.p.muted, tooltip="Refresh", on_click=lambda _: self._run_bg("refresh", self.load_workspace))
                             ),
                         ],
@@ -1860,7 +2097,7 @@ class RecallFletApp:
         body = views.get(self.active_tab, self._build_home_tab)()
 
         shell_items: List[ft.Control] = [header]
-        if self.workspace_loading:
+        if is_refreshing:
             shell_items.append(loading_bar(self.p))
         shell_items.append(ft.Container(expand=True, content=body))
 
@@ -1887,6 +2124,7 @@ class RecallFletApp:
                 bgcolor=self.p.surface,
                 border=ft.Border.all(1, self.p.border),
                 border_radius=RADIUS_MD,
+                ink=True,
                 on_click=on_click,
                 content=ft.Column([ft.Text(value, font_family=FONT_MONO, size=22, weight=ft.FontWeight.BOLD, color=fg), ft.Text(label, size=11, color=self.p.muted)], spacing=2),
             )
@@ -1922,10 +2160,12 @@ class RecallFletApp:
         return ft.ListView(expand=True, padding=16, spacing=12, controls=items)
 
     def _goto_tab(self, idx: int) -> None:
+        self._clear_overlays()
         self.active_tab = idx
         self.render()
 
     def _open_study_seg(self, seg: str) -> None:
+        self._clear_overlays()
         self.active_tab = 2
         self.study_segment = seg
         self.render()
@@ -2032,6 +2272,7 @@ class RecallFletApp:
                 padding=ft.Padding.symmetric(horizontal=12, vertical=6),
                 border_radius=RADIUS_PILL,
                 bgcolor=self.p.accent if not self.selected_collection_id else self.p.sidebar,
+                ink=True,
                 content=ft.Text(f"All ({len(source_chapters)})", size=12, weight=ft.FontWeight.W_600, color=self._on_primary() if not self.selected_collection_id else self.p.ink),
                 on_click=lambda _: self._select_collection(""),
             )
@@ -2048,6 +2289,7 @@ class RecallFletApp:
                         padding=ft.Padding.symmetric(horizontal=12, vertical=6),
                         border_radius=RADIUS_PILL,
                         bgcolor=self.p.accent if active else self.p.sidebar,
+                        ink=True,
                         content=ft.Text(f"{col.get('title') or cid} ({len(col.get('chapters') or [])})", size=12, weight=ft.FontWeight.W_600, color=self._on_primary() if active else self.p.ink),
                         on_click=lambda _, _cid=cid: self._select_collection(_cid),
                     )
@@ -2092,7 +2334,7 @@ class RecallFletApp:
             controls=[
                 ft.Row(
                     [
-                        ft.Text(f"Library ({len(filtered)})", font_family=FONT_SERIF, size=22, weight=ft.FontWeight.BOLD, color=self.p.ink),
+                        ft.Text(f"Library ({len(filtered)})", font_family=FONT_SERIF, size=22, weight=ft.FontWeight.BOLD, color=self.p.ink, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                         ft.Row(
                             [
                                 ft.IconButton(icon=ft.Icons.FOLDER_OPEN_OUTLINED, tooltip="Documents & Doc AI", icon_color=self.p.accent, on_click=lambda _: self.open_documents_hub()),
@@ -2100,12 +2342,14 @@ class RecallFletApp:
                                 ft.FilledButton("+ New", bgcolor=self.p.accent, color=self._on_primary(), on_click=lambda _: self._show_new_chapter_dialog()),
                             ],
                             spacing=0,
+                            tight=True,
                         ),
                     ],
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 ),
                 filter_row,
                 ft.Row(search_row_controls, spacing=4),
+                *([loading_bar(self.p)] if self.is_busy("search") else []),
                 ft.Row(chips, scroll=ft.ScrollMode.AUTO, spacing=6),
                 *extra_bar,
                 *([self._card(ft.Text("No chapters match.", size=13, color=self.p.muted))] if not filtered else []),
@@ -2543,7 +2787,7 @@ class RecallFletApp:
         has_placeholder = (not self.reader_translated_text) and self._has_notes_placeholder(content_md)
 
         lang_dd = ft.Dropdown(value=self.reader_lang, dense=True, expand=True, options=[ft.dropdown.Option(code, label) for code, label in SUPPORTED_LANGUAGES])
-        style_dd = ft.Dropdown(value=self.reader_style, dense=True, width=130, options=[ft.dropdown.Option(code, label) for code, label in TRANSLATE_STYLES])
+        style_dd = ft.Dropdown(value=self.reader_style, dense=True, width=112, options=[ft.dropdown.Option(code, label) for code, label in TRANSLATE_STYLES])
 
         def do_translate(_: Any) -> None:
             if self.reader_translating:
@@ -2675,6 +2919,7 @@ class RecallFletApp:
                 border_radius=RADIUS_PILL,
                 bgcolor=self.p.accent if active else self.p.sidebar,
                 alignment=ft.Alignment(0, 0),
+                ink=True,
                 content=ft.Text(label, size=11, weight=ft.FontWeight.W_600, color=self._on_primary() if active else self.p.ink),
                 on_click=lambda _, k=key: self._set_study_seg(k),
             )
@@ -2784,12 +3029,15 @@ class RecallFletApp:
         is_approved = status in ("approved", "merged")
         fg = self.p.amber if status == "pending" else (self.p.add_ink if is_approved else self.p.del_ink)
         bg = self.p.amber_soft if status == "pending" else (self.p.add_bg if is_approved else self.p.del_bg)
-        actions: List[ft.Control] = [ft.TextButton("Diff / Edit", on_click=lambda _, _id=pid: self.open_pr_detail(_id))]
+        pr_busy = self.is_busy(f"pr:{pid}")
+        actions: List[ft.Control] = [ft.TextButton("Diff / Edit", disabled=pr_busy, on_click=lambda _, _id=pid: self.open_pr_detail(_id))]
         if status == "pending":
-            actions.append(ft.FilledButton("Approve", bgcolor=self.p.accent, color=self._on_primary(), on_click=lambda _, _id=pid: self._pr_action("merge", _id)))
-            actions.append(ft.OutlinedButton("Reject", on_click=lambda _, _id=pid: self._pr_action("reject", _id)))
+            actions.append(ft.FilledButton("Approve", bgcolor=self.p.accent, color=self._on_primary(), disabled=pr_busy, on_click=lambda _, _id=pid: self._pr_action("merge", _id)))
+            actions.append(ft.OutlinedButton("Reject", disabled=pr_busy, on_click=lambda _, _id=pid: self._pr_action("reject", _id)))
         elif is_approved:
-            actions.append(ft.OutlinedButton("Revert", on_click=lambda _, _id=pid: self._pr_action("revert", _id)))
+            actions.append(ft.OutlinedButton("Revert", disabled=pr_busy, on_click=lambda _, _id=pid: self._pr_action("revert", _id)))
+        if pr_busy:
+            actions.append(busy_ring(self.p.accent, size=16))
         inner = ft.Column(
             [
                 ft.Row([ft.Text(_clean_title(pr.get("title"), pid), size=12 if compact else 13, weight=ft.FontWeight.W_600, color=self.p.ink, expand=True, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS), self._pill(status.upper(), fg, bg)]),
@@ -3444,7 +3692,7 @@ class RecallFletApp:
 
             self._run_bg("add_token", _do, toast_ok="MCP token created!")
 
-        gloss_term_f = self._tf(label="Term = Spoken", hint_text="e.g. API=A P I", max_lines=1, expand=True)
+        gloss_term_f = self._tf(label="Term = Spoken", hint_text="e.g. SQL=Sequel or API=A P I", max_lines=1, expand=True)
         gloss_lang_dd = ft.Dropdown(
             label="Language",
             value="hi-IN",
@@ -3456,17 +3704,30 @@ class RecallFletApp:
         def add_glossary(_: Any = None) -> None:
             raw = (gloss_term_f.value or "").strip()
             if "=" not in raw:
-                self.toast("Use format: API=A P I", is_error=True)
+                self.toast("Use format: SQL=Sequel (or API=A P I)", is_error=True)
                 return
-            term, spoken = raw.split("=", 1)
+            term_raw, spoken_raw = raw.split("=", 1)
+            term, spoken = term_raw.strip(), spoken_raw.strip()
+            if not term or not spoken:
+                self.toast("Enter both sides: SQL=Sequel (or API=A P I)", is_error=True)
+                return
+            if len(term) > 80 or len(spoken) > 160:
+                self.toast("Term max 80 chars, spoken max 160 chars.", is_error=True)
+                return
             lang = gloss_lang_dd.value or "hi-IN"
-            self._run_bg("add_gloss", lambda: (self.client.create_pronunciation(lang, {term.strip(): spoken.strip()}), self.refresh_settings()), toast_ok="Glossary added")
+            self._run_bg("add_gloss", lambda: (self.client.create_pronunciation(lang, {term: spoken}), self.refresh_settings()), toast_ok="Glossary added")
 
         gloss_term_f.on_submit = add_glossary
 
+        def _gloss_id(entry: Dict[str, Any]) -> str:
+            return str(entry.get("dictionary_id") or entry.get("dict_id") or entry.get("id") or "").strip()
+
         def del_glossary(dict_id: str) -> None:
+            if not dict_id:
+                self.toast("Missing dictionary ID.", is_error=True)
+                return
             prev = list(self.pronunciations)
-            self.pronunciations = [d for d in self.pronunciations if str(d.get("dict_id") or d.get("id") or "") != dict_id]
+            self.pronunciations = [d for d in self.pronunciations if _gloss_id(d) != dict_id]
             self.render()
             self.toast("Glossary deleted")
 
@@ -3584,12 +3845,12 @@ class RecallFletApp:
 
         gloss_rows = []
         for d in self.pronunciations[:6]:
-            did = str(d.get("dict_id") or d.get("id") or "")
+            did = _gloss_id(d)
             gloss_rows.append(
                 ft.Row(
                     [
-                        ft.Text(did, font_family=FONT_MONO, size=10, color=self.p.muted, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                        ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=16, tooltip="Delete glossary", on_click=lambda _, _id=did: del_glossary(_id)),
+                        ft.Text(did or "Unnamed dictionary", font_family=FONT_MONO, size=10, color=self.p.muted, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_size=16, tooltip="Delete glossary", disabled=not did, on_click=lambda _, _id=did: del_glossary(_id)),
                     ],
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 )

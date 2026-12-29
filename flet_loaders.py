@@ -6,7 +6,7 @@ from typing import Any, Callable, List, Optional
 
 import flet as ft
 
-from theme_tokens import RADIUS_MD, RecallPalette
+from theme_tokens import RADIUS_MD, RADIUS_PILL, RecallPalette
 
 
 def loading_bar(p: RecallPalette, value: Optional[float] = None, height: int = 3) -> ft.ProgressBar:
@@ -15,6 +15,7 @@ def loading_bar(p: RecallPalette, value: Optional[float] = None, height: int = 3
         bar_height=height,
         color=p.accent,
         bgcolor=p.border,
+        border_radius=RADIUS_PILL,
     )
 
 

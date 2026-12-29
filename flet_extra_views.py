@@ -138,6 +138,7 @@ def build_assessment_runner_view(app: "RecallFletApp") -> ft.Control:
                         bgcolor=app.p.accent_soft if selected else app.p.surface,
                         border=ft.Border.all(1.5 if selected else 1, app.p.accent if selected else app.p.border),
                         border_radius=RADIUS_MD,
+                        ink=True,
                         on_click=lambda _, _qid=qid, _oi=oi: (app.asmt_answers.__setitem__(_qid, _oi), app.render()),
                         content=ft.Text(f"{chr(65 + oi)}.  {opt_text}", size=12, color=app.p.accent if selected else app.p.ink),
                     )
@@ -177,21 +178,34 @@ def build_assessment_runner_view(app: "RecallFletApp") -> ft.Control:
             )
         )
 
-    q_cards.append(
-        ft.FilledButton(
-            "Grading..." if app.asmt_submitting else "Submit & Grade Assessment",
-            bgcolor=app.p.accent,
-            color=app._on_primary(),
-            disabled=app.asmt_submitting,
-            height=44,
-            on_click=submit,
+    asmt_loading = app.is_busy("open_asmt")
+    if asmt_loading and not questions:
+        q_cards = [*skeleton_cards(app.p, count=3)]
+    else:
+        q_cards.append(
+            busy_filled_button(
+                "Submit & Grade Assessment",
+                "Grading…",
+                app.asmt_submitting,
+                submit,
+                app.p,
+                app._on_primary(),
+                height=44,
+            )
         )
-    )
 
     return ft.Container(
         expand=True,
         bgcolor=app.p.bg,
-        content=ft.Column([header, ft.ListView(expand=True, padding=16, spacing=10, controls=q_cards)], spacing=0, expand=True),
+        content=ft.Column(
+            [
+                header,
+                *([loading_bar(app.p)] if (asmt_loading or app.asmt_submitting) else []),
+                ft.ListView(expand=True, padding=16, spacing=10, controls=q_cards),
+            ],
+            spacing=0,
+            expand=True,
+        ),
     )
 
 
@@ -677,6 +691,7 @@ def build_documents_view(app: "RecallFletApp") -> ft.Control:
                                 ft.OutlinedButton("Vision OCR → PR", disabled=app.doc_busy, on_click=lambda _, _d=d: extract_existing(_d, "vision")),
                             ],
                             spacing=6,
+                            wrap=True,
                         ),
                     ],
                     spacing=4,
@@ -747,10 +762,13 @@ def build_attachments_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Contr
         ),
     )
 
+    att_loading = app.is_busy("open_att")
     items: List[ft.Control] = [
         ft.Text(f"Attached ({len(atts)})", size=13, weight=ft.FontWeight.W_600, color=app.p.ink),
     ]
-    if not atts:
+    if att_loading and not atts:
+        items.extend(skeleton_cards(app.p, count=2))
+    elif not atts:
         items.append(app._card(ft.Text("No attachments yet.", size=12, color=app.p.muted)))
     for a in atts:
         aid = str(a.get("id") or a.get("attachmentId") or "")
@@ -783,5 +801,13 @@ def build_attachments_view(app: "RecallFletApp", ch: Dict[str, Any]) -> ft.Contr
     return ft.Container(
         expand=True,
         bgcolor=app.p.bg,
-        content=ft.Column([header, ft.ListView(expand=True, padding=16, spacing=8, controls=items)], spacing=0, expand=True),
+        content=ft.Column(
+            [
+                header,
+                *([loading_bar(app.p)] if att_loading else []),
+                ft.ListView(expand=True, padding=16, spacing=8, controls=items),
+            ],
+            spacing=0,
+            expand=True,
+        ),
     )
