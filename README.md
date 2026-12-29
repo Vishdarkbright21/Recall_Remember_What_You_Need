@@ -19,7 +19,7 @@ flowchart LR
 ```
 
 - **Strict per-user isolation:** Every row (`chapters`, `proposals`, `notes`, `quizzes`, `pomodoro_sessions`, `sessions`, `idempotency_keys`, `ai_cache`) is scoped by `user_id NOT NULL` with `ON DELETE CASCADE`.
-- **Encrypted BYOK:** Each user saves their own `SARVAM_API_KEY` in **Settings**. Keys are encrypted with AES-256-GCM using `user_id` as AAD, decrypted strictly in memory per request via `ContextVar`, never logged, and returned only masked (`••••F87P`). There is **no shared server-key fallback** in multi-user mode.
+- **Sarvam API key modes:** Supports both **hosted shared-key mode** (default `RECALL_ALLOW_SHARED_KEY=1` so demo users can try Recall immediately with the server's `SARVAM_API_KEY`) and **per-user encrypted BYOK** (keys stored with AES-256-GCM using `user_id` as AAD, decrypted strictly in memory per request via `ContextVar`, never logged, returned only masked; set `RECALL_ALLOW_SHARED_KEY=0` to disable shared fallback).
 - **Browser isolation:** IndexedDB (`recall_db_<userId>`) and `localStorage` preferences (`recall_prefs_v2_<userId>`) are namespaced by user and wiped on logout / account deletion.
 - **Legacy local mode:** `server.py` + `mcp_server.py` (29 stdio tools) remain available for single-user local disk workflows.
 
@@ -42,7 +42,7 @@ flowchart LR
 | 11 | **Pronunciation Dictionary** | `client.pronunciation_dictionary` | Technical acronym glossaries (`term=spoken`) passed as `dict_id` into `bulbul:v4-flash` |
 | 12 | **MCP (Remote + Local)** | `remote_mcp.py` (**16** HTTP tools) & `mcp_server.py` (**29** stdio tools) | Proposal-only agent workflows for Cursor, Claude Desktop, Antigravity, and Cowork |
 
-**Supported Languages:** `en-IN`, `hi-IN`, `hinglish`, `bn-IN`, `ta-IN`, `te-IN`, `mr-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `pa-IN`, `od-IN`.
+**Supported Languages:** **23** languages for translation via `sarvam-translate:v1` (`mayura:v1` for colloquial/code-mixed Hinglish), with **11** languages supported for Bulbul TTS Read Aloud & Voice Tutor audio (`bn-IN`, `en-IN`, `gu-IN`, `hi-IN`, `kn-IN`, `ml-IN`, `mr-IN`, `od-IN`, `pa-IN`, `ta-IN`, `te-IN`; the remaining 12 gracefully fall back to text-only replies).
 
 ---
 
